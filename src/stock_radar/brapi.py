@@ -55,7 +55,7 @@ def fetch_quote(symbol: str, currency: str, api_key: str, base_url: str = BASE_U
 
 def parse_quote(body: bytes, symbol: str, currency: str) -> Quote:
     try:
-        payload = json.loads(body, parse_float=Decimal, parse_int=Decimal)
+        payload = json.loads(body, parse_float=Decimal, parse_int=Decimal, object_pairs_hook=_reject_duplicate_keys)
     except (ValueError, InvalidOperation):
         raise QuoteError("provider_invalid_json") from None
     results = payload.get("results") if isinstance(payload, dict) else None
@@ -73,6 +73,13 @@ def parse_quote(body: bytes, symbol: str, currency: str) -> Quote:
     if price <= 0:
         raise QuoteError("provider_invalid_price")
     return Quote(symbol=symbol, currency=currency, price=price, quoted_at=_parse_time(result.get("regularMarketTime")))
+
+
+def _reject_duplicate_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate object key")
+    return result
 
 
 def _parse_time(value: object) -> datetime:

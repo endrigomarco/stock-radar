@@ -92,6 +92,24 @@ def check_provider_contract() -> None:
             assert error.code == expected, error.code
         else:
             raise AssertionError(f"Invalid provider payload accepted: {change}")
+    quote_fields = '"currency": "BRL", "regularMarketPrice": 12.34, "regularMarketTime": "2026-03-16T13:20:00.000Z"'
+    literal = brapi.parse_quote(('{"results": [{"symbol": "AAAA3", "longName": "Synthetic", ' + quote_fields + '}]}').encode(), "AAAA3", "BRL")
+    assert isinstance(literal.price, Decimal) and literal.price == Decimal("12.34") and literal.price + Decimal("0.01") == Decimal("12.35")
+    for duplicated in [
+        '{"results": [{"symbol": "AAAA3", ' + quote_fields + '}], "results": [{"symbol": "BBBB3", ' + quote_fields + '}]}',
+        '{"results": [{"symbol": "BBBB3", "symbol": "AAAA3", ' + quote_fields + '}]}',
+        '{"results": [{"symbol": "AAAA3", "currency": "USD", ' + quote_fields + '}]}',
+        '{"results": [{"symbol": "AAAA3", "regularMarketPrice": 99.99, ' + quote_fields + '}]}',
+        '{"results": [{"symbol": "AAAA3", "longName": "Leaked", "longName": "Other", ' + quote_fields + '}]}',
+        '{"results": [{"symbol": "AAAA3", "extra": {"secretField": 1, "secretField": 2}, ' + quote_fields + '}]}',
+    ]:
+        try:
+            brapi.parse_quote(duplicated.encode(), "AAAA3", "BRL")
+        except brapi.QuoteError as error:
+            assert error.code == "provider_invalid_json" and str(error) == "provider_invalid_json", error.code
+            assert repr(error) == "QuoteError('provider_invalid_json')" and error.__cause__ is None and error.__suppress_context__
+        else:
+            raise AssertionError("Duplicate provider key accepted")
     seen = []
 
     class Handler(BaseHTTPRequestHandler):
