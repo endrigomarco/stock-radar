@@ -1,6 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, time, timezone
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation, getcontext, localcontext
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 from threading import Barrier, Thread
@@ -110,6 +110,7 @@ def check_provider_contract() -> None:
             assert repr(error) == "QuoteError('provider_invalid_json')" and error.__cause__ is None and error.__suppress_context__
         else:
             raise AssertionError("Duplicate provider key accepted")
+    check_provider_price_rounding()
     seen = []
 
     class Handler(BaseHTTPRequestHandler):
@@ -144,6 +145,39 @@ def check_provider_contract() -> None:
         assert len(seen) == 2
     finally:
         server.shutdown()
+
+
+def quote_body_with_price(price_literal: str) -> bytes:
+    return ('{"results": [{"symbol": "AAAA3", "currency": "BRL", "regularMarketPrice": ' + price_literal + ', "regularMarketTime": "2026-03-16T13:20:00.000Z"}]}').encode()
+
+
+def assert_invalid_price(body: bytes) -> None:
+    try:
+        brapi.parse_quote(body, "AAAA3", "BRL")
+    except brapi.QuoteError as error:
+        assert error.code == "provider_invalid_price", error.code
+        assert error.__cause__ is None and (error.__context__ is None or error.__suppress_context__)
+    else:
+        raise AssertionError(f"Invalid provider price accepted: {body!r}")
+
+
+def check_provider_price_rounding() -> None:
+    for literal, expected in [
+        ("12.34567891", Decimal("12.34567891")),
+        ("9999999999999999.99999999", Decimal("9999999999999999.99999999")),
+        ("0.00000001", Decimal("0.00000001")),
+    ]:
+        parsed = brapi.parse_quote(quote_body_with_price(literal), "AAAA3", "BRL")
+        assert isinstance(parsed.price, Decimal) and parsed.price == expected and parsed.price < brapi.MAX_PRICE, literal
+        assert parsed.price.as_tuple().exponent == -8, literal
+    for literal in ["9999999999999999.999999999", "0.000000001", "10000000000000000", "0"]:
+        assert_invalid_price(quote_body_with_price(literal))
+    with localcontext() as context:
+        context.prec = 10
+        context.traps[InvalidOperation] = True
+        assert_invalid_price(quote_body_with_price("123.45"))
+    assert getcontext().prec == 28
+    assert brapi.parse_quote(quote_body_with_price("123.45"), "AAAA3", "BRL").price == Decimal("123.45")
 
 
 def check_calendar(admin, monitor_engine, collector_engine, reader_engine) -> None:

@@ -69,8 +69,11 @@ def parse_quote(body: bytes, symbol: str, currency: str) -> Quote:
     price = result.get("regularMarketPrice")
     if not isinstance(price, Decimal) or not price.is_finite() or not 0 < price < MAX_PRICE:
         raise QuoteError("provider_invalid_price")
-    price = price.quantize(PRICE_QUANTUM)
-    if price <= 0:
+    try:
+        price = price.quantize(PRICE_QUANTUM)
+    except ArithmeticError:
+        raise QuoteError("provider_invalid_price") from None
+    if not price.is_finite() or not 0 < price < MAX_PRICE:
         raise QuoteError("provider_invalid_price")
     return Quote(symbol=symbol, currency=currency, price=price, quoted_at=_parse_time(result.get("regularMarketTime")))
 
