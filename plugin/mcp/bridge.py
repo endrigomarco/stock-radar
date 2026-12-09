@@ -1,4 +1,6 @@
+import ipaddress
 import logging
+import re
 import subprocess
 import sys
 from collections.abc import AsyncIterator
@@ -26,6 +28,28 @@ MAX_TOKEN_LENGTH = 512
 UNAVAILABLE_CODE = -32001
 EXIT_CONFIGURATION = 1
 EXIT_UNAVAILABLE = 2
+MAX_CHECK_PAGES = 100
+REPEATED_CURSOR_MESSAGE = "the service repeated a tools/list cursor"
+PAGE_LIMIT_MESSAGE = f"the tool catalog exceeded {MAX_CHECK_PAGES} pages"
+CHECK_ARGUMENT = "--check"
+SUPPORTED_ARGUMENTS = ([], [CHECK_ARGUMENT])
+USAGE_MESSAGE = f"unknown arguments. Use no argument or {CHECK_ARGUMENT}."
+MIN_PORT = 1
+MAX_PORT = 65535
+MAX_PORT_DIGITS = len(str(MAX_PORT))
+MAX_HOSTNAME_LENGTH = 253
+DNS_LABEL_PATTERN = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?")
+IPV4_CANDIDATE_PATTERN = re.compile(r"[0-9.]+")
+PORT_PATTERN = re.compile(r"[0-9]+")
+URL_COMPONENT_DELIMITERS = frozenset("?#")
+ENDPOINT_FORMAT_MESSAGE = (
+    "The Stock Radar endpoint must be an https URL without whitespace, control characters, credentials, "
+    "query or fragment."
+)
+ENDPOINT_HOST_MESSAGE = (
+    "The Stock Radar endpoint host must be a DNS name, an IPv4 address or a bracketed IPv6 address without a zone."
+)
+ENDPOINT_PORT_MESSAGE = "The Stock Radar endpoint port must be a decimal number from 1 to 65535."
 
 logger = logging.getLogger(BRIDGE_NAME)
 
@@ -34,10 +58,64 @@ class BridgeConfigurationError(Exception):
     pass
 
 
+def validate_port(suffix: str) -> None:
+    digits = suffix.removeprefix(":")
+    if digits == suffix or not PORT_PATTERN.fullmatch(digits):
+        raise BridgeConfigurationError(ENDPOINT_PORT_MESSAGE)
+    significant_digits = digits.lstrip("0")
+    if not significant_digits or len(significant_digits) > MAX_PORT_DIGITS:
+        raise BridgeConfigurationError(ENDPOINT_PORT_MESSAGE)
+    if not MIN_PORT <= int(significant_digits) <= MAX_PORT:
+        raise BridgeConfigurationError(ENDPOINT_PORT_MESSAGE)
+
+
+def validate_ipv6_host(host: str) -> None:
+    if "%" in host:
+        raise BridgeConfigurationError(ENDPOINT_HOST_MESSAGE)
+    try:
+        ipaddress.IPv6Address(host)
+    except ValueError:
+        raise BridgeConfigurationError(ENDPOINT_HOST_MESSAGE) from None
+
+
+def validate_named_host(host: str) -> None:
+    if IPV4_CANDIDATE_PATTERN.fullmatch(host):
+        try:
+            ipaddress.IPv4Address(host)
+        except ValueError:
+            raise BridgeConfigurationError(ENDPOINT_HOST_MESSAGE) from None
+        return
+    if len(host) > MAX_HOSTNAME_LENGTH or not all(DNS_LABEL_PATTERN.fullmatch(label) for label in host.split(".")):
+        raise BridgeConfigurationError(ENDPOINT_HOST_MESSAGE)
+
+
+def validate_authority(authority: str) -> None:
+    if authority.startswith("["):
+        host, closing, suffix = authority[1:].partition("]")
+        if not closing:
+            raise BridgeConfigurationError(ENDPOINT_HOST_MESSAGE)
+        validate_ipv6_host(host)
+    else:
+        host, separator, port = authority.partition(":")
+        suffix = separator + port
+        validate_named_host(host)
+    if suffix:
+        validate_port(suffix)
+
+
 def validate_endpoint(endpoint: str) -> str:
-    parts = urlsplit(endpoint)
-    if parts.scheme != "https" or not parts.hostname or parts.username or parts.password:
-        raise BridgeConfigurationError("The Stock Radar endpoint must be an https URL without credentials.")
+    if any(
+        character.isspace() or not character.isprintable() or character in URL_COMPONENT_DELIMITERS
+        for character in endpoint
+    ):
+        raise BridgeConfigurationError(ENDPOINT_FORMAT_MESSAGE)
+    try:
+        parts = urlsplit(endpoint)
+    except ValueError:
+        raise BridgeConfigurationError(ENDPOINT_FORMAT_MESSAGE) from None
+    if parts.scheme != "https" or not parts.netloc or "@" in parts.netloc:
+        raise BridgeConfigurationError(ENDPOINT_FORMAT_MESSAGE)
+    validate_authority(parts.netloc)
     return endpoint
 
 
@@ -132,30 +210,50 @@ async def serve(endpoint: str, token: str) -> None:
         await bridge.run(read_stream, write_stream, bridge.create_initialization_options())
 
 
+async def count_tools(session: ClientSession) -> tuple[int, str | None]:
+    total = 0
+    cursor: str | None = None
+    seen_cursors: set[str] = set()
+    for _ in range(MAX_CHECK_PAGES):
+        params = None if cursor is None else types.PaginatedRequestParams(cursor=cursor)
+        listed = await session.list_tools(params=params)
+        total += len(listed.tools)
+        cursor = listed.next_cursor
+        if cursor is None:
+            return total, None
+        if cursor in seen_cursors:
+            return total, REPEATED_CURSOR_MESSAGE
+        seen_cursors.add(cursor)
+    return total, PAGE_LIMIT_MESSAGE
+
+
 async def check(endpoint: str, token: str) -> int:
     try:
         async with remote_session(endpoint, token) as session:
-            listed = await session.list_tools()
+            total, failure = await count_tools(session)
     except Exception as error:
         print(f"{BRIDGE_NAME}: check failed ({describe_failure(error)}).", file=sys.stderr)
         return EXIT_UNAVAILABLE
-    print(f"{BRIDGE_NAME}: check passed, {len(listed.tools)} tools discovered.", file=sys.stderr)
+    if failure is not None:
+        print(f"{BRIDGE_NAME}: check failed ({failure}).", file=sys.stderr)
+        return EXIT_UNAVAILABLE
+    print(f"{BRIDGE_NAME}: check passed, {total} tools discovered.", file=sys.stderr)
     return 0
 
 
 def main(arguments: list[str]) -> int:
     logging.basicConfig(stream=sys.stderr, level=logging.WARNING, format="%(name)s: %(message)s")
+    if arguments not in SUPPORTED_ARGUMENTS:
+        print(f"{BRIDGE_NAME}: {USAGE_MESSAGE}", file=sys.stderr)
+        return EXIT_CONFIGURATION
     try:
         endpoint = validate_endpoint(ENDPOINT)
         token = read_token()
     except BridgeConfigurationError as error:
         print(f"{BRIDGE_NAME}: {error}", file=sys.stderr)
         return EXIT_CONFIGURATION
-    if arguments == ["--check"]:
+    if arguments == [CHECK_ARGUMENT]:
         return anyio.run(check, endpoint, token)
-    if arguments:
-        print(f"{BRIDGE_NAME}: unknown arguments. Use no argument or --check.", file=sys.stderr)
-        return EXIT_CONFIGURATION
     anyio.run(serve, endpoint, token)
     return 0
 

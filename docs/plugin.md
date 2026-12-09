@@ -109,7 +109,8 @@ only. Tool arguments are validated by the service, not by the bridge.
 
 | Property | Behaviour |
 |---|---|
-| Endpoint | Fixed constant in `bridge.py`, required to be `https` without embedded credentials |
+| Arguments | Only no argument (the stdio bridge) or exactly `--check` (the connection check). Any other argument list, including a typo, an extra argument after `--check` or a repeated `--check`, is rejected first, before the endpoint check, the Keychain read and any connection: exit code 1, nothing on standard output and a fixed usage message on the error stream that never repeats the supplied arguments |
+| Endpoint | Fixed constant in `bridge.py`, checked after the arguments and before the Keychain read and any connection: `https` only, with no embedded credentials or empty userinfo, no query or fragment (an empty `?` or `#` included) and no whitespace or control characters anywhere. The host must be a DNS name with letters, digits and internal hyphens (labels of 1 to 63 characters, at most 253 in total, no trailing dot), an IPv4 address or a bracketed IPv6 address without a zone. An explicit port must be decimal digits with a value from 1 to 65535. An accepted endpoint is used exactly as written, including its path and port. A rejected endpoint stops the bridge with exit code 1, nothing on standard output and a fixed message on the error stream that never repeats the URL or any part of it |
 | TLS | Certificate validation on; no option to disable it |
 | Timeouts | 10 seconds to connect, 60 seconds to read |
 | Redirects | The SDK follows a redirect only within the same origin; a redirect elsewhere fails the call and the credential is not sent there |
@@ -117,6 +118,7 @@ only. Tool arguments are validated by the service, not by the bridge.
 | Credential | Reader token read from the Keychain item `stock-radar-mcp`, account `reader`, once at start |
 | Failures | Refused token, unreachable service, timeout or redirect become an MCP error with code -32001, never a tool result |
 | Tool errors | A result with `isError` from the service is passed through as it is |
+| Connection check | `--check` opens one session and follows `nextCursor` across `tools/list` pages, then reports the total number of tools; only a missing cursor ends the listing. It sends at most 100 page requests. A cursor that repeats any earlier one, or a page 100 that still returns a cursor, ends the check with exit code 2 and a fixed message that never repeats a cursor or any response content. Normal `tools/list` forwarding is unchanged and returns each page with its cursor as the service sent it |
 | Output | Standard output carries MCP only. Diagnostics go to the error stream and name the kind of failure and the HTTP status, never a token, a header or tool data |
 
 The manifest starts `/bin/sh ${CLAUDE_PLUGIN_ROOT}/mcp/start.sh`. The launcher runs the bridge with the
