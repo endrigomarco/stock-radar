@@ -21,6 +21,69 @@ from stock_radar.services.webhooks import WebhookService, process_receipt
 from stock_radar.settings import Settings
 
 
+REJECTED_MARKER = "REJECTED_RECORD_MARKER"
+LOOKUP_ID = "lookup-resilience-id"
+NO_MATCH = "No matching events in retained logs."
+
+
+def run_lookup(directory, *arguments):
+    environment = {**os.environ, "LOG_DIRECTORY": str(directory), "ERROR_LOOKUP_ID": ""}
+    result = subprocess.run([sys.executable, "-m", "stock_radar.observability.query", *arguments], env=environment, capture_output=True, check=False)
+    stdout = result.stdout.decode("utf-8")
+    stderr = result.stderr.decode("utf-8", errors="replace")
+    assert result.returncode == 0, stderr
+    assert stderr == "" and "Traceback" not in stdout, stderr
+    return stdout
+
+
+def assert_no_rejected_content(output, secret):
+    assert REJECTED_MARKER not in output and secret not in output, output
+
+
+def write_lookup_fixture(lookup, secret):
+    def record(**fields):
+        return json.dumps(fields).encode("utf-8") + b"\n"
+
+    lookup.mkdir()
+    (lookup / "events.jsonl.5").write_bytes(record(level="ERROR", event="oldest_valid"))
+    (lookup / "events.jsonl.1").write_bytes(b"".join([
+        b'{"level": "ERROR", "event": "' + REJECTED_MARKER.encode() + b'", "secret": "' + secret.encode() + b'"\n',
+        b"[1, 2]\n",
+        b"42\n",
+        b"null\n",
+        b'"' + REJECTED_MARKER.encode() + b'"\n',
+        b"\xff\xfe" + record(level="ERROR", event=REJECTED_MARKER, secret=secret),
+        record(level=["ERROR"], event=REJECTED_MARKER, secret=secret),
+        record(level={"name": "WARNING"}, event=REJECTED_MARKER, secret=secret),
+        record(level="INFO", request_id=[LOOKUP_ID], error_id={"id": LOOKUP_ID}, event=REJECTED_MARKER, secret=secret),
+        record(level="ERROR", event="middle_valid")
+    ]))
+    (lookup / "events.jsonl").write_bytes(b"".join([
+        record(level="INFO", request_id=LOOKUP_ID, event="informational_match"),
+        b"\x80not utf-8 " + secret.encode() + b"\n",
+        record(level="WARNING", event="newest_valid"),
+        record(level="INFO", event="unselected_info")
+    ]))
+
+
+def check_lookup_resilience(directory, secret):
+    lookup = Path(directory) / "lookup"
+    write_lookup_fixture(lookup, secret)
+    default = run_lookup(lookup)
+    positions = [default.find(name) for name in ("oldest_valid", "middle_valid", "newest_valid")]
+    assert -1 not in positions and positions == sorted(positions), default
+    assert "informational_match" not in default and "unselected_info" not in default
+    assert default.count('"event"') == 3
+    limited = run_lookup(lookup, "--limit", "2")
+    assert "oldest_valid" not in limited and "middle_valid" in limited and "newest_valid" in limited
+    by_id = run_lookup(lookup, "--id", LOOKUP_ID)
+    assert "informational_match" in by_id and by_id.count('"event"') == 1, by_id
+    assert run_lookup(lookup, "--id", "absent-lookup-id").strip() == NO_MATCH
+    assert run_lookup(lookup / "missing").strip() == NO_MATCH
+    for output in [default, limited, by_id]:
+        assert_no_rejected_content(output, secret)
+
+
 def main() -> None:
     secret = "SENSITIVE_TEST_MARKER_DO_NOT_LOG"
     settings = Settings.from_environment()
@@ -88,6 +151,7 @@ def main() -> None:
             assert private not in retained
         result = subprocess.run([sys.executable, "-m", "stock_radar.observability.query", "--id", error_id], env={**os.environ, "LOG_DIRECTORY": directory}, capture_output=True, text=True, check=True)
         assert error_id in result.stdout and secret not in result.stdout
+        check_lookup_resilience(directory, secret)
         rotation = Path(directory) / "rotation"
         rotation.mkdir()
         handlers = [SharedRotatingHandler(rotation / "events.jsonl", maxBytes=600, backupCount=2, delay=True) for _ in range(2)]
@@ -108,7 +172,7 @@ def main() -> None:
         for path in [rotation / "events.jsonl", rotation / "events.jsonl.1", rotation / "events.jsonl.2"]:
             assert all(json.loads(line)["event"] == "rotation_check" for line in path.read_text().splitlines())
         configure_logging(None)
-    print("Observability checks passed: safe HTTP/MCP boundaries, correlation, concurrent isolation, metrics, webhook errors, durable lookup and log-storage failure isolation.")
+    print("Observability checks passed: safe HTTP/MCP boundaries, correlation, concurrent isolation, metrics, webhook errors, durable lookup, malformed-record lookup and log-storage failure isolation.")
 
 
 if __name__ == "__main__":

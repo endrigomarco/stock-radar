@@ -4,6 +4,27 @@ import json
 import os
 from pathlib import Path
 
+LOOKUP_KEYS = ("request_id", "error_id", "fingerprint", "receipt_id")
+DEFAULT_LEVELS = ("ERROR", "WARNING")
+ROTATED_FILE_COUNT = 5
+
+
+def parse_event(raw_line: bytes) -> dict | None:
+    try:
+        event = json.loads(raw_line.decode("utf-8"))
+    except ValueError:
+        return None
+    if not isinstance(event, dict):
+        return None
+    return event
+
+
+def matches_lookup(event: dict, lookup_id: str) -> bool:
+    if lookup_id:
+        return any(event.get(key) == lookup_id for key in LOOKUP_KEYS)
+    level = event.get("level")
+    return any(level == selected for selected in DEFAULT_LEVELS)
+
 
 def main() -> None:
     parser = argparse.ArgumentParser()
@@ -13,18 +34,14 @@ def main() -> None:
     if not 1 <= args.limit <= 1000:
         parser.error("limit must be between 1 and 1000")
     directory = Path(os.environ.get("LOG_DIRECTORY", "/var/log/stock-radar"))
-    files = [directory / f"events.jsonl.{index}" for index in range(5, 0, -1)] + [directory / "events.jsonl"]
+    files = [directory / f"events.jsonl.{index}" for index in range(ROTATED_FILE_COUNT, 0, -1)] + [directory / "events.jsonl"]
     events = deque(maxlen=args.limit)
     for path in files:
         try:
-            with path.open() as stream:
-                for line in stream:
-                    try:
-                        event = json.loads(line)
-                    except json.JSONDecodeError:
-                        continue
-                    matches = args.id in {event.get(key) for key in ("request_id", "error_id", "fingerprint", "receipt_id")} if args.id else event.get("level") in {"ERROR", "WARNING"}
-                    if matches:
+            with path.open("rb") as stream:
+                for raw_line in stream:
+                    event = parse_event(raw_line)
+                    if event is not None and matches_lookup(event, args.id):
                         events.append(event)
         except FileNotFoundError:
             continue

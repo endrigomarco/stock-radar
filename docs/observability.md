@@ -31,6 +31,11 @@ Use the actual identifier without angle brackets. It runs an on-demand Docker co
 access to the log volume and no database/API credentials. It works while the API is stopped, provided
 its runtime image has been built. ENV_FILE selects the same Compose project and volume as other commands.
 
+Lookup reads each retained line independently. Lines that are not valid UTF-8, are not valid JSON or are
+not JSON objects are skipped silently, without echoing their content or reporting a count, and lookup
+continues with later lines and files. Undecodable bytes are rejected rather than repaired. Because skipped
+lines are not reported, an expected event that does not appear may indicate a corrupted record.
+
 Each captured failure has an occurrence-specific `error_id` and a fingerprint derived from exception type
 and stack locations. Fingerprints group repeated failures at the same code locations and may change after
 code changes. Logs include UTC timestamps, component, request correlation, exception class, filenames,
