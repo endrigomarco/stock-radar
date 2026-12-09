@@ -14,8 +14,9 @@ from urllib.parse import urlsplit
 
 import anyio
 import uvicorn
-from mcp import ClientSession, StdioServerParameters
+from mcp import ClientSession, StdioServerParameters, types
 from mcp.client.stdio import stdio_client
+from mcp.server.lowlevel import Server
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.shared.exceptions import MCPError
@@ -32,6 +33,9 @@ PASSWORD_SENTINEL = "synthetic-password-sentinel"
 QUERY_SENTINEL = "synthetic-query-sentinel"
 FRAGMENT_SENTINEL = "synthetic-fragment-sentinel"
 SECRET_SENTINELS = (USER_SENTINEL, PASSWORD_SENTINEL, QUERY_SENTINEL, FRAGMENT_SENTINEL)
+CURSOR_SENTINEL = "synthetic-cursor-sentinel"
+PAGED_TOOL_PREFIX = "synthetic_paged_tool"
+CHECK_TIMEOUT_SECONDS = 60
 LONGEST_HOST = ".".join(("a" * 63, "b" * 63, "c" * 63, "d" * 61))
 OVERSIZED_PORT_DIGITS = 5000
 ACCEPTED_ENDPOINTS = (
@@ -165,6 +169,33 @@ def synthetic_application(seen_authorization: list[str]):
     return guarded
 
 
+def page_cursor(number: int) -> str:
+    return f"{CURSOR_SENTINEL}-{number}"
+
+
+def paginated_application(pages: dict[str | None, tuple[int, str | None]], requested: list[str | None]):
+    async def list_tools(context, params: types.PaginatedRequestParams | None) -> types.ListToolsResult:
+        cursor = None if params is None else params.cursor
+        requested.append(cursor)
+        if cursor not in pages:
+            raise MCPError(types.INVALID_PARAMS, "synthetic unknown cursor")
+        tool_count, next_cursor = pages[cursor]
+        tools = [
+            types.Tool(name=f"{PAGED_TOOL_PREFIX}_{len(requested)}_{index}", input_schema={"type": "object"})
+            for index in range(tool_count)
+        ]
+        return types.ListToolsResult(tools=tools, next_cursor=next_cursor)
+
+    server = Server("Synthetic paginated Stock Radar", version="9.9.9", on_list_tools=list_tools)
+    return server.streamable_http_app(stateless_http=True, json_response=True)
+
+
+def chained_pages(page_count: int, last_cursor: str | None) -> dict[str | None, tuple[int, str | None]]:
+    cursors = [None] + [page_cursor(number) for number in range(1, page_count)]
+    next_cursors = cursors[1:] + [last_cursor]
+    return {cursor: (1, next_cursor) for cursor, next_cursor in zip(cursors, next_cursors)}
+
+
 def redirecting_application(location: str):
     async def application(scope, receive, send):
         if scope["type"] == "lifespan":
@@ -262,6 +293,80 @@ async def check_failures(endpoint: str, closed_endpoint: str, redirect_endpoint:
         await expect_failure(session)
     async with bridged(redirect_endpoint, SYNTHETIC_TOKEN, error_log) as session:
         await expect_failure(session)
+
+
+def run_check(endpoint: str) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        [sys.executable, "-I", "-B", str(CHECKS_DIRECTORY / "bridge_harness.py"), "--check"],
+        env={
+            "BRIDGE_TEST_PLUGIN_DIRECTORY": str(BRIDGE_DIRECTORY),
+            "BRIDGE_TEST_ENDPOINT": endpoint,
+            "BRIDGE_TEST_TOKEN": SYNTHETIC_TOKEN,
+        },
+        capture_output=True, text=True, timeout=CHECK_TIMEOUT_SECONDS, check=False,
+    )
+
+
+def assert_check_outcome(completed: subprocess.CompletedProcess, expected_code: int, expected_message: str) -> None:
+    assert completed.returncode == expected_code, (completed.returncode, completed.stderr)
+    assert completed.stdout == ""
+    assert completed.stderr.strip() == f"{bridge.BRIDGE_NAME}: {expected_message}", completed.stderr
+    for rejected in (CURSOR_SENTINEL, SYNTHETIC_TOKEN, "Bearer", PAGED_TOOL_PREFIX):
+        assert rejected not in completed.stderr, "check diagnostics exposed a cursor, credential or tool data"
+
+
+def passed_message(tool_count: int) -> str:
+    return f"check passed, {tool_count} tools discovered."
+
+
+def failed_message(failure: str) -> str:
+    return f"check failed ({failure})."
+
+
+def check_paginated_case(
+    pages: dict[str | None, tuple[int, str | None]],
+    expected_requests: list[str | None],
+    expected: tuple[int, str],
+) -> None:
+    requested: list[str | None] = []
+    with running(paginated_application(pages, requested)) as port:
+        completed = run_check(f"http://127.0.0.1:{port}/mcp")
+    assert requested == expected_requests, f"unexpected tools/list requests: {len(requested)}"
+    assert_check_outcome(completed, *expected)
+
+
+def check_paginated_discovery(single_page_endpoint: str) -> None:
+    assert_check_outcome(run_check(single_page_endpoint), 0, passed_message(3))
+    first, second = page_cursor(1), page_cursor(2)
+    check_paginated_case({None: (2, first), first: (3, None)}, [None, first], (0, passed_message(5)))
+    check_paginated_case({None: (2, ""), "": (3, None)}, [None, ""], (0, passed_message(5)))
+    check_paginated_case({None: (0, None)}, [None], (0, passed_message(0)))
+    unavailable = bridge.EXIT_UNAVAILABLE
+    repeated = failed_message(bridge.REPEATED_CURSOR_MESSAGE)
+    exceeded = failed_message(bridge.PAGE_LIMIT_MESSAGE)
+    check_paginated_case({None: (1, first), first: (1, first)}, [None, first], (unavailable, repeated))
+    check_paginated_case(
+        {None: (1, first), first: (1, second), second: (1, first)}, [None, first, second], (unavailable, repeated)
+    )
+    limit = bridge.MAX_CHECK_PAGES
+    assert limit == 100
+    limited_requests = [None] + [page_cursor(number) for number in range(1, limit)]
+    check_paginated_case(chained_pages(limit, None), limited_requests, (0, passed_message(limit)))
+    overflow = chained_pages(limit, page_cursor(limit))
+    overflow[page_cursor(limit)] = (1, None)
+    check_paginated_case(overflow, limited_requests, (unavailable, exceeded))
+
+
+async def check_paginated_forwarding(error_log) -> None:
+    first = page_cursor(1)
+    requested: list[str | None] = []
+    with running(paginated_application({None: (2, first), first: (3, None)}, requested)) as port:
+        async with bridged(f"http://127.0.0.1:{port}/mcp", SYNTHETIC_TOKEN, error_log) as session:
+            listed = await session.list_tools()
+            assert len(listed.tools) == 2 and listed.next_cursor == first
+            following = await session.list_tools(params=types.PaginatedRequestParams(cursor=first))
+            assert len(following.tools) == 3 and following.next_cursor is None
+    assert requested == [None, first], "forwarding changed the tools/list requests"
 
 
 def check_configuration() -> None:
@@ -382,13 +487,18 @@ def main() -> None:
             with running(redirecting_application(f"http://127.0.0.1:{foreign_port}/mcp")) as redirect_port:
                 anyio.run(check_forwarding, endpoint, error_log)
                 anyio.run(check_failures, endpoint, f"http://127.0.0.1:{free_port()}/mcp", f"http://127.0.0.1:{redirect_port}/mcp", error_log)
+                check_paginated_discovery(endpoint)
+        anyio.run(check_paginated_forwarding, error_log)
         error_log.seek(0)
         diagnostics = error_log.read()
     assert f"Bearer {SYNTHETIC_TOKEN}" in seen_authorization
     assert foreign_authorization == [], "credentials followed a redirect to another origin"
     assert SYNTHETIC_TOKEN not in diagnostics and WRONG_TOKEN not in diagnostics and "Bearer" not in diagnostics
     assert "request failed" in diagnostics
-    print("Bridge checks passed: discovery, forwarding, tool errors, authentication, transport, redirects and diagnostics.")
+    print(
+        "Bridge checks passed: discovery, paginated check counting, forwarding, tool errors, authentication, "
+        "transport, redirects and diagnostics."
+    )
 
 
 if __name__ == "__main__":

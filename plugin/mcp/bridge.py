@@ -28,6 +28,9 @@ MAX_TOKEN_LENGTH = 512
 UNAVAILABLE_CODE = -32001
 EXIT_CONFIGURATION = 1
 EXIT_UNAVAILABLE = 2
+MAX_CHECK_PAGES = 100
+REPEATED_CURSOR_MESSAGE = "the service repeated a tools/list cursor"
+PAGE_LIMIT_MESSAGE = f"the tool catalog exceeded {MAX_CHECK_PAGES} pages"
 MIN_PORT = 1
 MAX_PORT = 65535
 MAX_PORT_DIGITS = len(str(MAX_PORT))
@@ -204,14 +207,34 @@ async def serve(endpoint: str, token: str) -> None:
         await bridge.run(read_stream, write_stream, bridge.create_initialization_options())
 
 
+async def count_tools(session: ClientSession) -> tuple[int, str | None]:
+    total = 0
+    cursor: str | None = None
+    seen_cursors: set[str] = set()
+    for _ in range(MAX_CHECK_PAGES):
+        params = None if cursor is None else types.PaginatedRequestParams(cursor=cursor)
+        listed = await session.list_tools(params=params)
+        total += len(listed.tools)
+        cursor = listed.next_cursor
+        if cursor is None:
+            return total, None
+        if cursor in seen_cursors:
+            return total, REPEATED_CURSOR_MESSAGE
+        seen_cursors.add(cursor)
+    return total, PAGE_LIMIT_MESSAGE
+
+
 async def check(endpoint: str, token: str) -> int:
     try:
         async with remote_session(endpoint, token) as session:
-            listed = await session.list_tools()
+            total, failure = await count_tools(session)
     except Exception as error:
         print(f"{BRIDGE_NAME}: check failed ({describe_failure(error)}).", file=sys.stderr)
         return EXIT_UNAVAILABLE
-    print(f"{BRIDGE_NAME}: check passed, {len(listed.tools)} tools discovered.", file=sys.stderr)
+    if failure is not None:
+        print(f"{BRIDGE_NAME}: check failed ({failure}).", file=sys.stderr)
+        return EXIT_UNAVAILABLE
+    print(f"{BRIDGE_NAME}: check passed, {total} tools discovered.", file=sys.stderr)
     return 0
 
 
