@@ -31,6 +31,9 @@ EXIT_UNAVAILABLE = 2
 MAX_CHECK_PAGES = 100
 REPEATED_CURSOR_MESSAGE = "the service repeated a tools/list cursor"
 PAGE_LIMIT_MESSAGE = f"the tool catalog exceeded {MAX_CHECK_PAGES} pages"
+CHECK_ARGUMENT = "--check"
+SUPPORTED_ARGUMENTS = ([], [CHECK_ARGUMENT])
+USAGE_MESSAGE = f"unknown arguments. Use no argument or {CHECK_ARGUMENT}."
 MIN_PORT = 1
 MAX_PORT = 65535
 MAX_PORT_DIGITS = len(str(MAX_PORT))
@@ -240,17 +243,17 @@ async def check(endpoint: str, token: str) -> int:
 
 def main(arguments: list[str]) -> int:
     logging.basicConfig(stream=sys.stderr, level=logging.WARNING, format="%(name)s: %(message)s")
+    if arguments not in SUPPORTED_ARGUMENTS:
+        print(f"{BRIDGE_NAME}: {USAGE_MESSAGE}", file=sys.stderr)
+        return EXIT_CONFIGURATION
     try:
         endpoint = validate_endpoint(ENDPOINT)
         token = read_token()
     except BridgeConfigurationError as error:
         print(f"{BRIDGE_NAME}: {error}", file=sys.stderr)
         return EXIT_CONFIGURATION
-    if arguments == ["--check"]:
+    if arguments == [CHECK_ARGUMENT]:
         return anyio.run(check, endpoint, token)
-    if arguments:
-        print(f"{BRIDGE_NAME}: unknown arguments. Use no argument or --check.", file=sys.stderr)
-        return EXIT_CONFIGURATION
     anyio.run(serve, endpoint, token)
     return 0
 

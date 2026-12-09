@@ -392,6 +392,14 @@ def check_configuration() -> None:
     assert completed.returncode == bridge.EXIT_CONFIGURATION, completed
     assert completed.stdout == ""
     assert "Keychain" in completed.stderr
+    mistyped = subprocess.run(
+        [sys.executable, "-I", "-B", str(BRIDGE_DIRECTORY / "bridge.py"), "--chek", f"--token={SYNTHETIC_TOKEN}"],
+        capture_output=True, text=True, timeout=30, check=False,
+    )
+    assert mistyped.returncode == bridge.EXIT_CONFIGURATION, mistyped
+    assert mistyped.stdout == ""
+    assert mistyped.stderr.strip() == f"{bridge.BRIDGE_NAME}: {bridge.USAGE_MESSAGE}", mistyped.stderr
+    assert "Keychain" not in mistyped.stderr and SYNTHETIC_TOKEN not in mistyped.stderr
 
 
 def assert_safe_text(text: str, rejected: str) -> None:
@@ -475,10 +483,99 @@ def check_endpoint_rejection_in_main() -> None:
     assert (bridge.ENDPOINT, bridge.read_token, bridge.remote_session) == originals
 
 
+UNSUPPORTED_ARGUMENTS = (
+    ["--chek"],
+    ["check"],
+    ["--CHECK"],
+    ["--check="],
+    [""],
+    ["--check", "--check"],
+    ["--check", "--verbose"],
+    ["--verbose", "--check"],
+    [f"--token={SYNTHETIC_TOKEN}"],
+    ["--check", f"--password={PASSWORD_SENTINEL}"],
+    [f"https://{USER_SENTINEL}:{PASSWORD_SENTINEL}@synthetic.example/mcp"],
+)
+SUPPORTED_MODES = (([], "serve"), (["--check"], "check"))
+RECORDED_MAIN_NAMES = ("ENDPOINT", "validate_endpoint", "read_token", "remote_session", "check", "serve")
+
+
+@contextmanager
+def recorded_argument_dependencies(endpoint: str):
+    calls: list[str] = []
+    validate = bridge.validate_endpoint
+
+    def record_validation(candidate: str) -> str:
+        calls.append("validate_endpoint")
+        return validate(candidate)
+
+    def record_token_read() -> str:
+        calls.append("read_token")
+        return SYNTHETIC_TOKEN
+
+    def record_remote_session(*arguments, **keywords):
+        calls.append("remote_session")
+        raise AssertionError("remote session opened during argument checks")
+
+    async def record_check(*arguments) -> int:
+        calls.append("check")
+        return 0
+
+    async def record_serve(*arguments) -> None:
+        calls.append("serve")
+
+    originals = tuple(getattr(bridge, name) for name in RECORDED_MAIN_NAMES)
+    replacements = (endpoint, record_validation, record_token_read, record_remote_session, record_check, record_serve)
+    for name, replacement in zip(RECORDED_MAIN_NAMES, replacements):
+        setattr(bridge, name, replacement)
+    try:
+        yield calls
+    finally:
+        for name, original in zip(RECORDED_MAIN_NAMES, originals):
+            setattr(bridge, name, original)
+
+
+def run_main_with_arguments(arguments: list[str], endpoint: str) -> tuple[int, str, str, list[str]]:
+    standard_output = io.StringIO()
+    standard_error = io.StringIO()
+    with recorded_argument_dependencies(endpoint) as calls:
+        with redirect_stdout(standard_output), redirect_stderr(standard_error):
+            code = bridge.main(list(arguments))
+    return code, standard_output.getvalue(), standard_error.getvalue(), calls
+
+
+def assert_usage_rejection(arguments: list[str], endpoint: str) -> None:
+    code, standard_output, standard_error, calls = run_main_with_arguments(arguments, endpoint)
+    case = UNSUPPORTED_ARGUMENTS.index(arguments)
+    assert code == bridge.EXIT_CONFIGURATION, f"argument case {case} returned {code}"
+    assert standard_output == "", f"argument case {case} wrote to standard output"
+    assert calls == [], f"argument case {case} reached configuration, Keychain or network: {calls}"
+    assert standard_error.strip() == f"{bridge.BRIDGE_NAME}: {bridge.USAGE_MESSAGE}", f"argument case {case}"
+    assert_safe_text(standard_error, "")
+    assert SYNTHETIC_TOKEN not in standard_error and "Bearer" not in standard_error, f"argument case {case}"
+    for argument in arguments:
+        if argument and argument not in bridge.USAGE_MESSAGE:
+            assert argument not in standard_error, f"argument case {case} echoed an argument"
+
+
+def check_argument_validation_in_main() -> None:
+    originals = tuple(getattr(bridge, name) for name in RECORDED_MAIN_NAMES)
+    invalid_endpoint = f"https://{USER_SENTINEL}:{PASSWORD_SENTINEL}@synthetic.example/mcp"
+    for arguments in UNSUPPORTED_ARGUMENTS:
+        assert_usage_rejection(arguments, bridge.ENDPOINT)
+        assert_usage_rejection(arguments, invalid_endpoint)
+    for arguments, mode in SUPPORTED_MODES:
+        code, standard_output, standard_error, calls = run_main_with_arguments(arguments, bridge.ENDPOINT)
+        assert code == 0 and standard_output == "" and standard_error == "", (mode, code, standard_error)
+        assert calls == ["validate_endpoint", "read_token", mode], (mode, calls)
+    assert tuple(getattr(bridge, name) for name in RECORDED_MAIN_NAMES) == originals
+
+
 def main() -> None:
     check_configuration()
     check_endpoint_validation()
     check_endpoint_rejection_in_main()
+    check_argument_validation_in_main()
     seen_authorization: list[str] = []
     foreign_authorization: list[str] = []
     with tempfile.TemporaryFile(mode="w+") as error_log:
@@ -496,8 +593,8 @@ def main() -> None:
     assert SYNTHETIC_TOKEN not in diagnostics and WRONG_TOKEN not in diagnostics and "Bearer" not in diagnostics
     assert "request failed" in diagnostics
     print(
-        "Bridge checks passed: discovery, paginated check counting, forwarding, tool errors, authentication, "
-        "transport, redirects and diagnostics."
+        "Bridge checks passed: argument validation, discovery, paginated check counting, forwarding, tool errors, "
+        "authentication, transport, redirects and diagnostics."
     )
 
 
