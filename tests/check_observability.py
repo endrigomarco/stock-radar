@@ -23,17 +23,27 @@ from stock_radar.settings import Settings
 
 REJECTED_MARKER = "REJECTED_RECORD_MARKER"
 LOOKUP_ID = "lookup-resilience-id"
+SEVERITY_ID = "lookup-severity-id"
 NO_MATCH = "No matching events in retained logs."
 
 
-def run_lookup(directory, *arguments):
-    environment = {**os.environ, "LOG_DIRECTORY": str(directory), "ERROR_LOOKUP_ID": ""}
+def execute_lookup(directory, arguments, lookup_id=""):
+    environment = {**os.environ, "LOG_DIRECTORY": str(directory), "ERROR_LOOKUP_ID": lookup_id}
     result = subprocess.run([sys.executable, "-m", "stock_radar.observability.query", *arguments], env=environment, capture_output=True, check=False)
-    stdout = result.stdout.decode("utf-8")
-    stderr = result.stderr.decode("utf-8", errors="replace")
-    assert result.returncode == 0, stderr
+    return result.returncode, result.stdout.decode("utf-8"), result.stderr.decode("utf-8", errors="replace")
+
+
+def run_lookup(directory, *arguments, lookup_id=""):
+    returncode, stdout, stderr = execute_lookup(directory, arguments, lookup_id)
+    assert returncode == 0, stderr
     assert stderr == "" and "Traceback" not in stdout, stderr
     return stdout
+
+
+def reject_lookup(directory, *arguments):
+    returncode, stdout, stderr = execute_lookup(directory, arguments)
+    assert returncode == 2, (returncode, stdout, stderr)
+    assert stdout == "" and "invalid choice" in stderr and "Traceback" not in stderr, stderr
 
 
 def assert_no_rejected_content(output, secret):
@@ -82,6 +92,57 @@ def check_lookup_resilience(directory, secret):
     assert run_lookup(lookup / "missing").strip() == NO_MATCH
     for output in [default, limited, by_id]:
         assert_no_rejected_content(output, secret)
+
+
+def event_names(output):
+    decoder = json.JSONDecoder()
+    names, position = [], 0
+    text = output.strip()
+    while position < len(text):
+        event, position = decoder.raw_decode(text, position)
+        names.append(event["event"])
+        position = len(text) - len(text[position:].lstrip())
+    return names
+
+
+def write_severity_fixture(severity):
+    def record(**fields):
+        return json.dumps(fields).encode("utf-8") + b"\n"
+
+    severity.mkdir()
+    (severity / "events.jsonl.2").write_bytes(b"".join([
+        record(level="ERROR", event="error_old", request_id=SEVERITY_ID),
+        record(level="WARNING", event="warning_old")
+    ]))
+    (severity / "events.jsonl.1").write_bytes(b"".join([
+        record(level="ERROR", event="error_mid"),
+        record(level="WARNING", event="warning_id_mid", receipt_id=SEVERITY_ID)
+    ]))
+    (severity / "events.jsonl").write_bytes(b"".join([
+        record(level="INFO", event="info_id", request_id=SEVERITY_ID),
+        record(level="ERROR", event="error_id_new", error_id=SEVERITY_ID),
+        record(level="WARNING", event="warning_new")
+    ]))
+
+
+def check_lookup_severity(directory):
+    severity = Path(directory) / "severity"
+    write_severity_fixture(severity)
+    assert event_names(run_lookup(severity, "--level", "ERROR")) == ["error_old", "error_mid", "error_id_new"]
+    assert event_names(run_lookup(severity, "--level", "WARNING")) == ["warning_old", "warning_id_mid", "warning_new"]
+    assert event_names(run_lookup(severity, "--level", "ERROR", "--limit", "1")) == ["error_id_new"]
+    assert event_names(run_lookup(severity, "--level", "WARNING", "--limit", "2")) == ["warning_id_mid", "warning_new"]
+    assert event_names(run_lookup(severity, "--id", SEVERITY_ID, "--level", "ERROR")) == ["error_old", "error_id_new"]
+    assert event_names(run_lookup(severity, "--id", SEVERITY_ID, "--level", "ERROR", "--limit", "1")) == ["error_id_new"]
+    assert event_names(run_lookup(severity, "--id", SEVERITY_ID, "--level", "WARNING")) == ["warning_id_mid"]
+    assert event_names(run_lookup(severity)) == ["error_old", "warning_old", "error_mid", "warning_id_mid", "error_id_new", "warning_new"]
+    assert event_names(run_lookup(severity, "--id", SEVERITY_ID)) == ["error_old", "warning_id_mid", "info_id", "error_id_new"]
+    assert event_names(run_lookup(severity, lookup_id=SEVERITY_ID)) == ["error_old", "warning_id_mid", "info_id", "error_id_new"]
+    assert event_names(run_lookup(severity, "--level", "WARNING", lookup_id=SEVERITY_ID)) == ["warning_id_mid"]
+    assert run_lookup(severity, "--id", "absent-severity-id", "--level", "ERROR").strip() == NO_MATCH
+    assert run_lookup(Path(directory) / "lookup", "--id", LOOKUP_ID, "--level", "WARNING").strip() == NO_MATCH
+    for invalid in ["INFO", "error", "Warning", ""]:
+        reject_lookup(severity, "--level", invalid)
 
 
 def main() -> None:
@@ -152,6 +213,7 @@ def main() -> None:
         result = subprocess.run([sys.executable, "-m", "stock_radar.observability.query", "--id", error_id], env={**os.environ, "LOG_DIRECTORY": directory}, capture_output=True, text=True, check=True)
         assert error_id in result.stdout and secret not in result.stdout
         check_lookup_resilience(directory, secret)
+        check_lookup_severity(directory)
         rotation = Path(directory) / "rotation"
         rotation.mkdir()
         handlers = [SharedRotatingHandler(rotation / "events.jsonl", maxBytes=600, backupCount=2, delay=True) for _ in range(2)]
@@ -172,7 +234,7 @@ def main() -> None:
         for path in [rotation / "events.jsonl", rotation / "events.jsonl.1", rotation / "events.jsonl.2"]:
             assert all(json.loads(line)["event"] == "rotation_check" for line in path.read_text().splitlines())
         configure_logging(None)
-    print("Observability checks passed: safe HTTP/MCP boundaries, correlation, concurrent isolation, metrics, webhook errors, durable lookup, malformed-record lookup and log-storage failure isolation.")
+    print("Observability checks passed: safe HTTP/MCP boundaries, correlation, concurrent isolation, metrics, webhook errors, durable lookup, malformed-record lookup, severity-filtered lookup and log-storage failure isolation.")
 
 
 if __name__ == "__main__":

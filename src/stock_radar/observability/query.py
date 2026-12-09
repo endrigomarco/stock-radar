@@ -19,7 +19,9 @@ def parse_event(raw_line: bytes) -> dict | None:
     return event
 
 
-def matches_lookup(event: dict, lookup_id: str) -> bool:
+def matches_lookup(event: dict, lookup_id: str, severity: str | None = None) -> bool:
+    if severity is not None and event.get("level") != severity:
+        return False
     if lookup_id:
         return any(event.get(key) == lookup_id for key in LOOKUP_KEYS)
     level = event.get("level")
@@ -30,6 +32,7 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--id", default=os.environ.get("ERROR_LOOKUP_ID", ""))
     parser.add_argument("--limit", type=int, default=30)
+    parser.add_argument("--level", choices=DEFAULT_LEVELS, default=None)
     args = parser.parse_args()
     if not 1 <= args.limit <= 1000:
         parser.error("limit must be between 1 and 1000")
@@ -41,7 +44,7 @@ def main() -> None:
             with path.open("rb") as stream:
                 for raw_line in stream:
                     event = parse_event(raw_line)
-                    if event is not None and matches_lookup(event, args.id):
+                    if event is not None and matches_lookup(event, args.id, args.level):
                         events.append(event)
         except FileNotFoundError:
             continue
