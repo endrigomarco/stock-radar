@@ -1,6 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, time, timezone
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation, getcontext, localcontext
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 from threading import Barrier, Thread
@@ -92,6 +92,26 @@ def check_provider_contract() -> None:
             assert error.code == expected, error.code
         else:
             raise AssertionError(f"Invalid provider payload accepted: {change}")
+    quote_fields = '"currency": "BRL", "regularMarketPrice": 12.34, "regularMarketTime": "2026-03-16T13:20:00.000Z"'
+    literal = brapi.parse_quote(('{"results": [{"symbol": "AAAA3", "longName": "Synthetic", ' + quote_fields + '}]}').encode(), "AAAA3", "BRL")
+    assert isinstance(literal.price, Decimal) and literal.price == Decimal("12.34") and literal.price + Decimal("0.01") == Decimal("12.35")
+    for duplicated in [
+        '{"results": [{"symbol": "AAAA3", ' + quote_fields + '}], "results": [{"symbol": "BBBB3", ' + quote_fields + '}]}',
+        '{"results": [{"symbol": "BBBB3", "symbol": "AAAA3", ' + quote_fields + '}]}',
+        '{"results": [{"symbol": "AAAA3", "currency": "USD", ' + quote_fields + '}]}',
+        '{"results": [{"symbol": "AAAA3", "regularMarketPrice": 99.99, ' + quote_fields + '}]}',
+        '{"results": [{"symbol": "AAAA3", "longName": "Leaked", "longName": "Other", ' + quote_fields + '}]}',
+        '{"results": [{"symbol": "AAAA3", "extra": {"secretField": 1, "secretField": 2}, ' + quote_fields + '}]}',
+    ]:
+        try:
+            brapi.parse_quote(duplicated.encode(), "AAAA3", "BRL")
+        except brapi.QuoteError as error:
+            assert error.code == "provider_invalid_json" and str(error) == "provider_invalid_json", error.code
+            assert repr(error) == "QuoteError('provider_invalid_json')" and error.__cause__ is None and error.__suppress_context__
+        else:
+            raise AssertionError("Duplicate provider key accepted")
+    check_provider_price_rounding()
+    check_provider_timestamps()
     seen = []
 
     class Handler(BaseHTTPRequestHandler):
@@ -126,6 +146,72 @@ def check_provider_contract() -> None:
         assert len(seen) == 2
     finally:
         server.shutdown()
+
+
+def quote_body_with_price(price_literal: str) -> bytes:
+    return ('{"results": [{"symbol": "AAAA3", "currency": "BRL", "regularMarketPrice": ' + price_literal + ', "regularMarketTime": "2026-03-16T13:20:00.000Z"}]}').encode()
+
+
+def assert_invalid_price(body: bytes) -> None:
+    try:
+        brapi.parse_quote(body, "AAAA3", "BRL")
+    except brapi.QuoteError as error:
+        assert error.code == "provider_invalid_price", error.code
+        assert error.__cause__ is None and (error.__context__ is None or error.__suppress_context__)
+    else:
+        raise AssertionError(f"Invalid provider price accepted: {body!r}")
+
+
+def parse_synthetic_timestamp(value: object) -> brapi.Quote:
+    body = {"results": [{"symbol": "AAAA3", "currency": "BRL", "regularMarketPrice": 12.34, "regularMarketTime": value}]}
+    return brapi.parse_quote(json.dumps(body).encode(), "AAAA3", "BRL")
+
+
+def check_provider_timestamps() -> None:
+    for value, expected in [
+        ("2026-03-16T13:20:00Z", datetime(2026, 3, 16, 13, 20, tzinfo=timezone.utc)),
+        ("2026-03-16T10:20:00-03:00", datetime(2026, 3, 16, 13, 20, tzinfo=timezone.utc)),
+        ("2026-03-16T23:50:30.250+05:30", datetime(2026, 3, 16, 18, 20, 30, 250000, tzinfo=timezone.utc)),
+        ("2026-03-16T22:30:00-03:00", datetime(2026, 3, 17, 1, 30, tzinfo=timezone.utc)),
+        ("0001-01-01T00:00:00Z", datetime(1, 1, 1, tzinfo=timezone.utc)),
+        ("0001-01-01T00:00:00-01:00", datetime(1, 1, 1, 1, tzinfo=timezone.utc)),
+        ("9999-12-31T23:59:59Z", datetime(9999, 12, 31, 23, 59, 59, tzinfo=timezone.utc)),
+        ("9999-12-31T23:59:59+01:00", datetime(9999, 12, 31, 22, 59, 59, tzinfo=timezone.utc)),
+    ]:
+        quoted_at = parse_synthetic_timestamp(value).quoted_at
+        assert quoted_at == expected and quoted_at.utcoffset() == timezone.utc.utcoffset(None), (value, quoted_at)
+        assert quoted_at.tzinfo == timezone.utc, (value, quoted_at.tzinfo)
+    for value in [
+        "0001-01-01T00:00:00+01:00", "9999-12-31T23:59:59-01:00", "0001-01-01T00:00:00+23:59", "9999-12-31T23:59:59-23:59",
+        "2026-13-16T13:20:00Z", "2026-03-16T25:00:00Z", "not-a-timestamp", "", "10000-01-01T00:00:00Z",
+        "2026-03-16T13:20:00", "0001-01-01T00:00:00", "9999-12-31T23:59:59", None, 1773667200, 12.5, ["2026-03-16T13:20:00Z"],
+    ]:
+        try:
+            parse_synthetic_timestamp(value)
+        except brapi.QuoteError as error:
+            assert error.code == "provider_invalid_timestamp" and str(error) == "provider_invalid_timestamp", (value, error.code)
+            assert error.__cause__ is None and (error.__context__ is None or error.__suppress_context__), value
+        else:
+            raise AssertionError(f"Invalid provider timestamp accepted: {value!r}")
+
+
+def check_provider_price_rounding() -> None:
+    for literal, expected in [
+        ("12.34567891", Decimal("12.34567891")),
+        ("9999999999999999.99999999", Decimal("9999999999999999.99999999")),
+        ("0.00000001", Decimal("0.00000001")),
+    ]:
+        parsed = brapi.parse_quote(quote_body_with_price(literal), "AAAA3", "BRL")
+        assert isinstance(parsed.price, Decimal) and parsed.price == expected and parsed.price < brapi.MAX_PRICE, literal
+        assert parsed.price.as_tuple().exponent == -8, literal
+    for literal in ["9999999999999999.999999999", "0.000000001", "10000000000000000", "0"]:
+        assert_invalid_price(quote_body_with_price(literal))
+    with localcontext() as context:
+        context.prec = 10
+        context.traps[InvalidOperation] = True
+        assert_invalid_price(quote_body_with_price("123.45"))
+    assert getcontext().prec == 28
+    assert brapi.parse_quote(quote_body_with_price("123.45"), "AAAA3", "BRL").price == Decimal("123.45")
 
 
 def check_calendar(admin, monitor_engine, collector_engine, reader_engine) -> None:
