@@ -31,6 +31,41 @@ Use the actual identifier without angle brackets. It runs an on-demand Docker co
 access to the log volume and no database/API credentials. It works while the API is stopped, provided
 its runtime image has been built. ENV_FILE selects the same Compose project and volume as other commands.
 
+Add `--level ERROR` or `--level WARNING` to keep only that severity. Values are case-sensitive; any other
+value is rejected with a usage error. Combined with an ID, an event must match both the ID and the level.
+The filter is applied before the latest `--limit` records (default 30) are kept, so the limit counts only
+matching events. Without `--level`, behavior is unchanged, including informational events for a matching
+ID. `make errors` does not forward this option, so run the same read-only lookup container directly. A
+command after the service name replaces its default command, so include the full module invocation:
+
+```sh
+docker compose --env-file .env run --rm --no-deps errors python -m stock_radar.observability.query --level ERROR
+docker compose --env-file .env run --rm --no-deps errors python -m stock_radar.observability.query --level WARNING --limit 10
+docker compose --env-file .env run --rm --no-deps errors python -m stock_radar.observability.query --id REPLACE_WITH_REQUEST_OR_ERROR_ID --level ERROR
+```
+
+Replace `.env` with the file you pass as ENV_FILE to your other commands, for example
+`--env-file .env.production`, so the lookup reads the same Compose project's log volume.
+
+Add `--format jsonl` for automated triage. The default, `--format pretty`, is unchanged: indented JSON
+per event and the plain-text no-match message. `jsonl` writes one compact JSON object per stdout line,
+oldest to newest, with no informational text; when no event matches, stdout is empty. `--id`, `--level`,
+`--limit` and skipped-record handling apply to both formats. Invalid values are rejected with a usage error
+on stderr and nothing on stdout. `make errors` does not forward this option either:
+
+```sh
+docker compose --env-file .env run --rm --no-deps errors python -m stock_radar.observability.query --format jsonl --id REPLACE_WITH_REQUEST_OR_ERROR_ID --level ERROR
+```
+
+In `jsonl` mode, matching events that cannot be written as strict JSON, such as records containing `NaN`
+or `Infinity`, are also skipped silently before `--limit` is applied, and lookup continues. `pretty` output
+still shows such records as stored.
+
+Lookup reads each retained line independently. Lines that are not valid UTF-8, are not valid JSON or are
+not JSON objects are skipped silently, without echoing their content or reporting a count, and lookup
+continues with later lines and files. Undecodable bytes are rejected rather than repaired. Because skipped
+lines are not reported, an expected event that does not appear may indicate a corrupted record.
+
 Each captured failure has an occurrence-specific `error_id` and a fingerprint derived from exception type
 and stack locations. Fingerprints group repeated failures at the same code locations and may change after
 code changes. Logs include UTC timestamps, component, request correlation, exception class, filenames,
