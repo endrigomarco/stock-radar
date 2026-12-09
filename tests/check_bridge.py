@@ -1,3 +1,4 @@
+import io
 import json
 import os
 import socket
@@ -6,8 +7,10 @@ import sys
 import tempfile
 import threading
 import time
-from contextlib import asynccontextmanager, contextmanager
+import traceback
+from contextlib import asynccontextmanager, contextmanager, redirect_stderr, redirect_stdout
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import anyio
 import uvicorn
@@ -24,10 +27,107 @@ PLUGIN_DIRECTORY = Path(os.environ.get("BRIDGE_PLUGIN_DIRECTORY", "/plugin"))
 BRIDGE_DIRECTORY = PLUGIN_DIRECTORY / "mcp"
 SYNTHETIC_TOKEN = "synthetic-reader-token-for-bridge-checks-only"
 WRONG_TOKEN = "synthetic-wrong-token-for-bridge-checks-only"
+USER_SENTINEL = "synthetic-user-sentinel"
+PASSWORD_SENTINEL = "synthetic-password-sentinel"
+QUERY_SENTINEL = "synthetic-query-sentinel"
+FRAGMENT_SENTINEL = "synthetic-fragment-sentinel"
+SECRET_SENTINELS = (USER_SENTINEL, PASSWORD_SENTINEL, QUERY_SENTINEL, FRAGMENT_SENTINEL)
+LONGEST_HOST = ".".join(("a" * 63, "b" * 63, "c" * 63, "d" * 61))
+OVERSIZED_PORT_DIGITS = 5000
+ACCEPTED_ENDPOINTS = (
+    "https://synthetic.example/mcp",
+    "HTTPS://Synthetic.Example/mcp",
+    "https://synthetic.example",
+    "https://synthetic.example:1/mcp",
+    "https://synthetic.example:65535/mcp",
+    "https://synthetic.example:000443/mcp",
+    f"https://synthetic.example:{'0' * OVERSIZED_PORT_DIGITS}443/mcp",
+    "https://synthetic-host.example/mcp/a%2Fb%3Fc%23d%40e",
+    "https://synthetic.example/caf\u00e9",
+    "https://xn--bcher-kva.example/mcp",
+    f"https://{'a' * 63}.example/mcp",
+    f"https://{LONGEST_HOST}/mcp",
+    "https://localhost:8444/mcp",
+    "https://192.0.2.10:8444/mcp",
+    "https://[2001:db8::1]/mcp",
+    "https://[2001:db8::1]:8444/mcp",
+)
+PARSER_FAILURE_ENDPOINTS = (
+    f"https://[2001:db8::1/mcp/{PASSWORD_SENTINEL}",
+    f"https://synthetic.example]/mcp/{PASSWORD_SENTINEL}",
+)
+REJECTED_ENDPOINTS = PARSER_FAILURE_ENDPOINTS + (
+    "",
+    "synthetic.example/mcp",
+    "http://synthetic.example/mcp",
+    "ftp://synthetic.example/mcp",
+    "https:///mcp",
+    "https:synthetic.example/mcp",
+    f"https://synthetic.example/mcp?token={QUERY_SENTINEL}",
+    f"https://synthetic.example?token={QUERY_SENTINEL}",
+    "https://synthetic.example/mcp?",
+    f"https://synthetic.example/mcp#{FRAGMENT_SENTINEL}",
+    "https://synthetic.example/mcp#",
+    " https://synthetic.example/mcp",
+    "https://synthetic.example/mcp ",
+    "\thttps://synthetic.example/mcp",
+    "https://synthetic.example/mcp\n",
+    "https://synthetic.exa\tmple/mcp",
+    "https://synthetic.example/m\rcp",
+    "https://synthetic.example/m\x00cp",
+    "https://synthetic.example/m\x7fcp",
+    "https://synthetic.example/m\u00a0cp",
+    f"https://{USER_SENTINEL}:{PASSWORD_SENTINEL}@synthetic.example/mcp",
+    f"https://{USER_SENTINEL}@synthetic.example/mcp",
+    f"https://:{PASSWORD_SENTINEL}@synthetic.example/mcp",
+    "https://@synthetic.example/mcp",
+    "https://:@synthetic.example/mcp",
+    "https://synthetic.example:0/mcp",
+    "https://synthetic.example:000000/mcp",
+    "https://synthetic.example:65536/mcp",
+    "https://synthetic.example:0065536/mcp",
+    f"https://synthetic.example:{'1' * OVERSIZED_PORT_DIGITS}/mcp",
+    f"https://synthetic.example:{'0' * OVERSIZED_PORT_DIGITS}/mcp",
+    "https://synthetic.example:99999/mcp",
+    "https://synthetic.example:/mcp",
+    "https://synthetic.example:abc/mcp",
+    "https://synthetic.example:+443/mcp",
+    "https://synthetic.example:-1/mcp",
+    "https://synthetic.example:443x/mcp",
+    "https://synthetic.example:443:443/mcp",
+    "https://synthetic.example:4\u0664\u0663/mcp",
+    "https://[2001:db8::1]:/mcp",
+    "https://[2001:db8::1]:0/mcp",
+    "https://[2001:db8::1]x/mcp",
+    "https://-synthetic.example/mcp",
+    "https://synthetic-.example/mcp",
+    "https://synthetic_host.example/mcp",
+    "https://synthetic..example/mcp",
+    "https://.synthetic.example/mcp",
+    "https://synthetic.example./mcp",
+    f"https://{'a' * 64}.example/mcp",
+    f"https://{LONGEST_HOST}e/mcp",
+    "https://synthetic%2Eexample/mcp",
+    "https://b\u00fccher.example/mcp",
+    "https://*.example/mcp",
+    "https://synthetic\\example/mcp",
+    "https://999.0.0.1/mcp",
+    "https://192.0.2/mcp",
+    "https://192.0.2.010/mcp",
+    "https://::1/mcp",
+    "https://[not-ipv6]/mcp",
+    "https://[192.0.2.10]/mcp",
+    "https://[fe80::1%25eth0]/mcp",
+    "https://[]/mcp",
+)
 
 sys.path.insert(0, str(BRIDGE_DIRECTORY))
 
 import bridge
+
+SAFE_ENDPOINT_MESSAGES = frozenset(
+    (bridge.ENDPOINT_FORMAT_MESSAGE, bridge.ENDPOINT_HOST_MESSAGE, bridge.ENDPOINT_PORT_MESSAGE)
+)
 
 
 class SyntheticStatus(BaseModel):
@@ -166,12 +266,6 @@ async def check_failures(endpoint: str, closed_endpoint: str, redirect_endpoint:
 
 def check_configuration() -> None:
     assert bridge.validate_endpoint(bridge.ENDPOINT) == bridge.ENDPOINT
-    for rejected in ("http://synthetic.example/mcp", "https://user:secret@synthetic.example/mcp", "synthetic.example/mcp", ""):
-        try:
-            bridge.validate_endpoint(rejected)
-        except bridge.BridgeConfigurationError:
-            continue
-        raise AssertionError(f"accepted endpoint {rejected}")
     original = bridge.SECURITY_COMMAND
     bridge.SECURITY_COMMAND = "/nonexistent/security"
     try:
@@ -195,8 +289,91 @@ def check_configuration() -> None:
     assert "Keychain" in completed.stderr
 
 
+def assert_safe_text(text: str, rejected: str) -> None:
+    assert not any(sentinel in text for sentinel in SECRET_SENTINELS), "rejected endpoint secret was echoed"
+    if rejected:
+        assert rejected not in text, "rejected endpoint was echoed"
+
+
+def rejection_of(rejected: str) -> bridge.BridgeConfigurationError:
+    try:
+        bridge.validate_endpoint(rejected)
+    except bridge.BridgeConfigurationError as error:
+        return error
+    raise AssertionError(f"accepted endpoint fixture {REJECTED_ENDPOINTS.index(rejected)}")
+
+
+def check_endpoint_validation() -> None:
+    for accepted in ACCEPTED_ENDPOINTS:
+        assert bridge.validate_endpoint(accepted) == accepted, accepted
+    for rejected in REJECTED_ENDPOINTS:
+        error = rejection_of(rejected)
+        assert str(error) in SAFE_ENDPOINT_MESSAGES
+        assert error.__cause__ is None
+        assert_safe_text(str(error), rejected)
+    for rejected in PARSER_FAILURE_ENDPOINTS:
+        try:
+            urlsplit(rejected)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("parser failure fixture no longer fails in the parser")
+        error = rejection_of(rejected)
+        assert error.__suppress_context__
+        formatted = "".join(traceback.format_exception(error))
+        assert "ValueError" not in formatted and "During handling" not in formatted
+        assert_safe_text(formatted, rejected)
+
+
+@contextmanager
+def recorded_main_dependencies(endpoint: str):
+    calls: list[str] = []
+
+    def record_token_read() -> str:
+        calls.append("read_token")
+        raise bridge.BridgeConfigurationError("Synthetic Keychain read intercepted.")
+
+    def record_remote_session(*arguments, **keywords):
+        calls.append("remote_session")
+        raise AssertionError("remote session opened during endpoint checks")
+
+    originals = (bridge.ENDPOINT, bridge.read_token, bridge.remote_session)
+    bridge.ENDPOINT, bridge.read_token, bridge.remote_session = endpoint, record_token_read, record_remote_session
+    try:
+        yield calls
+    finally:
+        bridge.ENDPOINT, bridge.read_token, bridge.remote_session = originals
+
+
+def run_main_with(endpoint: str) -> tuple[int, str, str, list[str]]:
+    standard_output = io.StringIO()
+    standard_error = io.StringIO()
+    with recorded_main_dependencies(endpoint) as calls:
+        with redirect_stdout(standard_output), redirect_stderr(standard_error):
+            code = bridge.main(["--check"])
+    return code, standard_output.getvalue(), standard_error.getvalue(), calls
+
+
+def check_endpoint_rejection_in_main() -> None:
+    originals = (bridge.ENDPOINT, bridge.read_token, bridge.remote_session)
+    for rejected in REJECTED_ENDPOINTS:
+        code, standard_output, standard_error, calls = run_main_with(rejected)
+        assert code == bridge.EXIT_CONFIGURATION
+        assert standard_output == ""
+        assert calls == [], "Keychain or network reached before endpoint rejection"
+        assert standard_error.strip() in {f"{bridge.BRIDGE_NAME}: {message}" for message in SAFE_ENDPOINT_MESSAGES}
+        assert_safe_text(standard_error, rejected)
+    code, standard_output, standard_error, calls = run_main_with(bridge.ENDPOINT)
+    assert code == bridge.EXIT_CONFIGURATION and standard_output == ""
+    assert calls == ["read_token"], "valid endpoint did not reach the Keychain read"
+    assert "Synthetic Keychain read intercepted." in standard_error
+    assert (bridge.ENDPOINT, bridge.read_token, bridge.remote_session) == originals
+
+
 def main() -> None:
     check_configuration()
+    check_endpoint_validation()
+    check_endpoint_rejection_in_main()
     seen_authorization: list[str] = []
     foreign_authorization: list[str] = []
     with tempfile.TemporaryFile(mode="w+") as error_log:

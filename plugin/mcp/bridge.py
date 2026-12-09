@@ -1,4 +1,6 @@
+import ipaddress
 import logging
+import re
 import subprocess
 import sys
 from collections.abc import AsyncIterator
@@ -26,6 +28,22 @@ MAX_TOKEN_LENGTH = 512
 UNAVAILABLE_CODE = -32001
 EXIT_CONFIGURATION = 1
 EXIT_UNAVAILABLE = 2
+MIN_PORT = 1
+MAX_PORT = 65535
+MAX_PORT_DIGITS = len(str(MAX_PORT))
+MAX_HOSTNAME_LENGTH = 253
+DNS_LABEL_PATTERN = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?")
+IPV4_CANDIDATE_PATTERN = re.compile(r"[0-9.]+")
+PORT_PATTERN = re.compile(r"[0-9]+")
+URL_COMPONENT_DELIMITERS = frozenset("?#")
+ENDPOINT_FORMAT_MESSAGE = (
+    "The Stock Radar endpoint must be an https URL without whitespace, control characters, credentials, "
+    "query or fragment."
+)
+ENDPOINT_HOST_MESSAGE = (
+    "The Stock Radar endpoint host must be a DNS name, an IPv4 address or a bracketed IPv6 address without a zone."
+)
+ENDPOINT_PORT_MESSAGE = "The Stock Radar endpoint port must be a decimal number from 1 to 65535."
 
 logger = logging.getLogger(BRIDGE_NAME)
 
@@ -34,10 +52,64 @@ class BridgeConfigurationError(Exception):
     pass
 
 
+def validate_port(suffix: str) -> None:
+    digits = suffix.removeprefix(":")
+    if digits == suffix or not PORT_PATTERN.fullmatch(digits):
+        raise BridgeConfigurationError(ENDPOINT_PORT_MESSAGE)
+    significant_digits = digits.lstrip("0")
+    if not significant_digits or len(significant_digits) > MAX_PORT_DIGITS:
+        raise BridgeConfigurationError(ENDPOINT_PORT_MESSAGE)
+    if not MIN_PORT <= int(significant_digits) <= MAX_PORT:
+        raise BridgeConfigurationError(ENDPOINT_PORT_MESSAGE)
+
+
+def validate_ipv6_host(host: str) -> None:
+    if "%" in host:
+        raise BridgeConfigurationError(ENDPOINT_HOST_MESSAGE)
+    try:
+        ipaddress.IPv6Address(host)
+    except ValueError:
+        raise BridgeConfigurationError(ENDPOINT_HOST_MESSAGE) from None
+
+
+def validate_named_host(host: str) -> None:
+    if IPV4_CANDIDATE_PATTERN.fullmatch(host):
+        try:
+            ipaddress.IPv4Address(host)
+        except ValueError:
+            raise BridgeConfigurationError(ENDPOINT_HOST_MESSAGE) from None
+        return
+    if len(host) > MAX_HOSTNAME_LENGTH or not all(DNS_LABEL_PATTERN.fullmatch(label) for label in host.split(".")):
+        raise BridgeConfigurationError(ENDPOINT_HOST_MESSAGE)
+
+
+def validate_authority(authority: str) -> None:
+    if authority.startswith("["):
+        host, closing, suffix = authority[1:].partition("]")
+        if not closing:
+            raise BridgeConfigurationError(ENDPOINT_HOST_MESSAGE)
+        validate_ipv6_host(host)
+    else:
+        host, separator, port = authority.partition(":")
+        suffix = separator + port
+        validate_named_host(host)
+    if suffix:
+        validate_port(suffix)
+
+
 def validate_endpoint(endpoint: str) -> str:
-    parts = urlsplit(endpoint)
-    if parts.scheme != "https" or not parts.hostname or parts.username or parts.password:
-        raise BridgeConfigurationError("The Stock Radar endpoint must be an https URL without credentials.")
+    if any(
+        character.isspace() or not character.isprintable() or character in URL_COMPONENT_DELIMITERS
+        for character in endpoint
+    ):
+        raise BridgeConfigurationError(ENDPOINT_FORMAT_MESSAGE)
+    try:
+        parts = urlsplit(endpoint)
+    except ValueError:
+        raise BridgeConfigurationError(ENDPOINT_FORMAT_MESSAGE) from None
+    if parts.scheme != "https" or not parts.netloc or "@" in parts.netloc:
+        raise BridgeConfigurationError(ENDPOINT_FORMAT_MESSAGE)
+    validate_authority(parts.netloc)
     return endpoint
 
 

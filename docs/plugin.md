@@ -109,7 +109,7 @@ only. Tool arguments are validated by the service, not by the bridge.
 
 | Property | Behaviour |
 |---|---|
-| Endpoint | Fixed constant in `bridge.py`, required to be `https` without embedded credentials |
+| Endpoint | Fixed constant in `bridge.py`, checked before the Keychain read and any connection: `https` only, with no embedded credentials or empty userinfo, no query or fragment (an empty `?` or `#` included) and no whitespace or control characters anywhere. The host must be a DNS name with letters, digits and internal hyphens (labels of 1 to 63 characters, at most 253 in total, no trailing dot), an IPv4 address or a bracketed IPv6 address without a zone. An explicit port must be decimal digits with a value from 1 to 65535. An accepted endpoint is used exactly as written, including its path and port. A rejected endpoint stops the bridge with exit code 1, nothing on standard output and a fixed message on the error stream that never repeats the URL or any part of it |
 | TLS | Certificate validation on; no option to disable it |
 | Timeouts | 10 seconds to connect, 60 seconds to read |
 | Redirects | The SDK follows a redirect only within the same origin; a redirect elsewhere fails the call and the credential is not sent there |
