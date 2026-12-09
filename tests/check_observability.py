@@ -145,6 +145,60 @@ def check_lookup_severity(directory):
         reject_lookup(severity, "--level", invalid)
 
 
+def reject_constant(name):
+    raise ValueError("nonstandard JSON constant " + name)
+
+
+def jsonl_names(output):
+    if output == "":
+        return []
+    assert output.endswith("\n"), output
+    names = []
+    for line in output[:-1].split("\n"):
+        event = json.loads(line, parse_constant=reject_constant)
+        assert isinstance(event, dict) and line == json.dumps(event, separators=(",", ":")), line
+        names.append(event["event"])
+    return names
+
+
+def write_non_finite_fixture(non_finite):
+    non_finite.mkdir()
+    (non_finite / "events.jsonl.1").write_bytes(b"".join([
+        b'{"level": "ERROR", "event": "finite_old", "ratio": 1.5}\n',
+        b'{"level": "ERROR", "event": "' + REJECTED_MARKER.encode() + b'", "ratio": NaN}\n'
+    ]))
+    (non_finite / "events.jsonl").write_bytes(b"".join([
+        b'{"level": "ERROR", "event": "' + REJECTED_MARKER.encode() + b'", "ratio": Infinity}\n',
+        b'{"level": "ERROR", "event": "finite_new", "detail": "line one\\nline two"}\n',
+        b'{"level": "ERROR", "event": "' + REJECTED_MARKER.encode() + b'", "nested": {"values": [-Infinity]}}\n'
+    ]))
+
+
+def check_lookup_jsonl(directory, secret):
+    lookup = Path(directory) / "lookup"
+    severity = Path(directory) / "severity"
+    resilient = run_lookup(lookup, "--format", "jsonl")
+    assert jsonl_names(resilient) == ["oldest_valid", "middle_valid", "newest_valid"], resilient
+    assert_no_rejected_content(resilient, secret)
+    assert jsonl_names(run_lookup(lookup, "--format", "jsonl", "--limit", "2")) == ["middle_valid", "newest_valid"]
+    assert jsonl_names(run_lookup(lookup, "--id", LOOKUP_ID, "--format", "jsonl")) == ["informational_match"]
+    assert jsonl_names(run_lookup(severity, "--id", SEVERITY_ID, "--level", "ERROR", "--format", "jsonl")) == ["error_old", "error_id_new"]
+    assert jsonl_names(run_lookup(severity, "--id", SEVERITY_ID, "--level", "ERROR", "--limit", "1", "--format", "jsonl")) == ["error_id_new"]
+    assert jsonl_names(run_lookup(severity, "--level", "WARNING", "--format", "jsonl", lookup_id=SEVERITY_ID)) == ["warning_id_mid"]
+    assert run_lookup(severity, "--id", "absent-severity-id", "--level", "ERROR", "--format", "jsonl") == ""
+    assert run_lookup(lookup, "--id", LOOKUP_ID, "--level", "WARNING", "--format", "jsonl") == ""
+    assert run_lookup(lookup / "missing", "--format", "jsonl") == ""
+    assert run_lookup(severity) == run_lookup(severity, "--format", "pretty")
+    assert run_lookup(lookup / "missing", "--format", "pretty").strip() == NO_MATCH
+    non_finite = Path(directory) / "non-finite"
+    write_non_finite_fixture(non_finite)
+    strict = run_lookup(non_finite, "--format", "jsonl", "--limit", "2")
+    assert jsonl_names(strict) == ["finite_old", "finite_new"], strict
+    assert "line one\\nline two" in strict and REJECTED_MARKER not in strict
+    for invalid in ["JSONL", "json", ""]:
+        reject_lookup(severity, "--format", invalid)
+
+
 def main() -> None:
     secret = "SENSITIVE_TEST_MARKER_DO_NOT_LOG"
     settings = Settings.from_environment()
@@ -214,6 +268,7 @@ def main() -> None:
         assert error_id in result.stdout and secret not in result.stdout
         check_lookup_resilience(directory, secret)
         check_lookup_severity(directory)
+        check_lookup_jsonl(directory, secret)
         rotation = Path(directory) / "rotation"
         rotation.mkdir()
         handlers = [SharedRotatingHandler(rotation / "events.jsonl", maxBytes=600, backupCount=2, delay=True) for _ in range(2)]
@@ -234,7 +289,7 @@ def main() -> None:
         for path in [rotation / "events.jsonl", rotation / "events.jsonl.1", rotation / "events.jsonl.2"]:
             assert all(json.loads(line)["event"] == "rotation_check" for line in path.read_text().splitlines())
         configure_logging(None)
-    print("Observability checks passed: safe HTTP/MCP boundaries, correlation, concurrent isolation, metrics, webhook errors, durable lookup, malformed-record lookup, severity-filtered lookup and log-storage failure isolation.")
+    print("Observability checks passed: safe HTTP/MCP boundaries, correlation, concurrent isolation, metrics, webhook errors, durable lookup, malformed-record lookup, severity-filtered lookup, JSON Lines lookup and log-storage failure isolation.")
 
 
 if __name__ == "__main__":

@@ -47,6 +47,20 @@ docker compose --env-file .env run --rm --no-deps errors python -m stock_radar.o
 Replace `.env` with the file you pass as ENV_FILE to your other commands, for example
 `--env-file .env.production`, so the lookup reads the same Compose project's log volume.
 
+Add `--format jsonl` for automated triage. The default, `--format pretty`, is unchanged: indented JSON
+per event and the plain-text no-match message. `jsonl` writes one compact JSON object per stdout line,
+oldest to newest, with no informational text; when no event matches, stdout is empty. `--id`, `--level`,
+`--limit` and skipped-record handling apply to both formats. Invalid values are rejected with a usage error
+on stderr and nothing on stdout. `make errors` does not forward this option either:
+
+```sh
+docker compose --env-file .env run --rm --no-deps errors python -m stock_radar.observability.query --format jsonl --id REPLACE_WITH_REQUEST_OR_ERROR_ID --level ERROR
+```
+
+In `jsonl` mode, matching events that cannot be written as strict JSON, such as records containing `NaN`
+or `Infinity`, are also skipped silently before `--limit` is applied, and lookup continues. `pretty` output
+still shows such records as stored.
+
 Lookup reads each retained line independently. Lines that are not valid UTF-8, are not valid JSON or are
 not JSON objects are skipped silently, without echoing their content or reporting a count, and lookup
 continues with later lines and files. Undecodable bytes are rejected rather than repaired. Because skipped
