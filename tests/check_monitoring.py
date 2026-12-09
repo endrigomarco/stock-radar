@@ -111,6 +111,7 @@ def check_provider_contract() -> None:
         else:
             raise AssertionError("Duplicate provider key accepted")
     check_provider_price_rounding()
+    check_provider_timestamps()
     seen = []
 
     class Handler(BaseHTTPRequestHandler):
@@ -159,6 +160,39 @@ def assert_invalid_price(body: bytes) -> None:
         assert error.__cause__ is None and (error.__context__ is None or error.__suppress_context__)
     else:
         raise AssertionError(f"Invalid provider price accepted: {body!r}")
+
+
+def parse_synthetic_timestamp(value: object) -> brapi.Quote:
+    body = {"results": [{"symbol": "AAAA3", "currency": "BRL", "regularMarketPrice": 12.34, "regularMarketTime": value}]}
+    return brapi.parse_quote(json.dumps(body).encode(), "AAAA3", "BRL")
+
+
+def check_provider_timestamps() -> None:
+    for value, expected in [
+        ("2026-03-16T13:20:00Z", datetime(2026, 3, 16, 13, 20, tzinfo=timezone.utc)),
+        ("2026-03-16T10:20:00-03:00", datetime(2026, 3, 16, 13, 20, tzinfo=timezone.utc)),
+        ("2026-03-16T23:50:30.250+05:30", datetime(2026, 3, 16, 18, 20, 30, 250000, tzinfo=timezone.utc)),
+        ("2026-03-16T22:30:00-03:00", datetime(2026, 3, 17, 1, 30, tzinfo=timezone.utc)),
+        ("0001-01-01T00:00:00Z", datetime(1, 1, 1, tzinfo=timezone.utc)),
+        ("0001-01-01T00:00:00-01:00", datetime(1, 1, 1, 1, tzinfo=timezone.utc)),
+        ("9999-12-31T23:59:59Z", datetime(9999, 12, 31, 23, 59, 59, tzinfo=timezone.utc)),
+        ("9999-12-31T23:59:59+01:00", datetime(9999, 12, 31, 22, 59, 59, tzinfo=timezone.utc)),
+    ]:
+        quoted_at = parse_synthetic_timestamp(value).quoted_at
+        assert quoted_at == expected and quoted_at.utcoffset() == timezone.utc.utcoffset(None), (value, quoted_at)
+        assert quoted_at.tzinfo == timezone.utc, (value, quoted_at.tzinfo)
+    for value in [
+        "0001-01-01T00:00:00+01:00", "9999-12-31T23:59:59-01:00", "0001-01-01T00:00:00+23:59", "9999-12-31T23:59:59-23:59",
+        "2026-13-16T13:20:00Z", "2026-03-16T25:00:00Z", "not-a-timestamp", "", "10000-01-01T00:00:00Z",
+        "2026-03-16T13:20:00", "0001-01-01T00:00:00", "9999-12-31T23:59:59", None, 1773667200, 12.5, ["2026-03-16T13:20:00Z"],
+    ]:
+        try:
+            parse_synthetic_timestamp(value)
+        except brapi.QuoteError as error:
+            assert error.code == "provider_invalid_timestamp" and str(error) == "provider_invalid_timestamp", (value, error.code)
+            assert error.__cause__ is None and (error.__context__ is None or error.__suppress_context__), value
+        else:
+            raise AssertionError(f"Invalid provider timestamp accepted: {value!r}")
 
 
 def check_provider_price_rounding() -> None:

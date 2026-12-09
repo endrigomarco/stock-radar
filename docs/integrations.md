@@ -43,6 +43,9 @@ exact decimals, never binary floats. `regularMarketPrice` must be a finite numbe
 10^16 as received; it is then rounded to eight decimal places with the default half-even rounding and must
 remain finite and strictly between zero and 10^16. A tiny positive price that rounds to zero, a price that
 rounds up to 10^16 or a rounding failure in the decimal arithmetic is rejected as `provider_invalid_price`.
+`regularMarketTime` must be an ISO 8601 string with a UTC offset or `Z`; it is normalized to UTC. A
+non-string, malformed or naive value, or one whose offset moves it outside the representable date range during
+UTC conversion (for example `0001-01-01T00:00:00+01:00`), is rejected as `provider_invalid_timestamp`.
 The documentation
 also allows a `token` query parameter; this project never uses it, so the key stays out of URLs.
 The [free plan](https://brapi.dev/pricing) lists one ticker per request, 15,000 requests per month, data

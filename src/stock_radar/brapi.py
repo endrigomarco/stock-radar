@@ -90,8 +90,8 @@ def _parse_time(value: object) -> datetime:
         raise QuoteError("provider_invalid_timestamp")
     try:
         parsed = datetime.fromisoformat(value)
-    except ValueError:
+        if parsed.tzinfo is None:
+            raise QuoteError("provider_invalid_timestamp")
+        return parsed.astimezone(timezone.utc)
+    except (ValueError, OverflowError):
         raise QuoteError("provider_invalid_timestamp") from None
-    if parsed.tzinfo is None:
-        raise QuoteError("provider_invalid_timestamp")
-    return parsed.astimezone(timezone.utc)
