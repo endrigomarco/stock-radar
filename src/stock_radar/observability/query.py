@@ -28,7 +28,9 @@ def read_events(path: Path) -> Iterator[dict]:
         return
 
 
-def event_matches(event: dict, lookup_id: str) -> bool:
+def event_matches(event: dict, lookup_id: str, level: str | None) -> bool:
+    if level and event.get("level") != level:
+        return False
     if lookup_id:
         return any(event.get(key) == lookup_id for key in LOOKUP_KEYS)
     return event.get("level") in DEFAULT_LEVELS
@@ -38,6 +40,7 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--id", default=os.environ.get("ERROR_LOOKUP_ID", ""))
     parser.add_argument("--limit", type=int, default=30)
+    parser.add_argument("--level", choices=DEFAULT_LEVELS)
     args = parser.parse_args()
     if not 1 <= args.limit <= 1000:
         parser.error("limit must be between 1 and 1000")
@@ -46,7 +49,7 @@ def main() -> None:
     events = deque(maxlen=args.limit)
     for path in files:
         for event in read_events(path):
-            if event_matches(event, args.id):
+            if event_matches(event, args.id, args.level):
                 events.append(event)
     for event in events:
         print(json.dumps(event, indent=2))

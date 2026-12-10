@@ -33,6 +33,22 @@ its runtime image has been built. ENV_FILE selects the same Compose project and 
 Lookup skips retained lines that are not valid UTF-8, cannot be parsed as JSON or are not JSON objects,
 then continues with later lines and files. Skipped lines are neither printed nor counted.
 
+To request only one severity, pass `--level ERROR` or `--level WARNING` to the lookup. Only these
+uppercase values are accepted; any other value, including lowercase, is rejected with a usage error.
+Combined with an ID, the lookup returns only events that match both the identifier and the level. The
+30-record window (or `--limit`, 1 to 1000) applies after filtering, so it keeps the latest matching
+records across rotated files. Without `--level`, behavior is unchanged, including informational events
+for a matching ID. `make errors` does not forward a level, so override the `errors` service command:
+
+```sh
+docker compose --env-file .env run --rm --no-deps errors python -m stock_radar.observability.query --level ERROR
+docker compose --env-file .env run --rm --no-deps errors python -m stock_radar.observability.query --id REPLACE_WITH_REQUEST_OR_ERROR_ID --level WARNING
+```
+
+Replace `.env` with the same environment file used by the stack whose logs you want to read. That file
+sets `COMPOSE_PROJECT_NAME`, which selects the project and its retained log volume; a different file or
+project reads a different, possibly empty, volume.
+
 Each captured failure has an occurrence-specific `error_id` and a fingerprint derived from exception type
 and stack locations. Fingerprints group repeated failures at the same code locations and may change after
 code changes. Logs include UTC timestamps, component, request correlation, exception class, filenames,

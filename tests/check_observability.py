@@ -54,9 +54,9 @@ def write_corrupt_logs(directory: Path, secret: str) -> None:
     (directory / "events.jsonl").write_bytes(b"\n".join([event_line(5, "ERROR"), rejected[0], rejected[6], event_line(6, "INFO", error_id="lookup-a")]))
 
 
-def run_lookup(directory: Path, secret: str, *arguments: str) -> list[int]:
+def run_lookup(directory: Path, secret: str, *arguments: str, environment_id: str = "") -> list[int]:
     environment = {key: value for key, value in os.environ.items() if key != "ERROR_LOOKUP_ID"}
-    result = subprocess.run([sys.executable, "-m", "stock_radar.observability.query", *arguments], env={**environment, "LOG_DIRECTORY": str(directory)}, capture_output=True, text=True)
+    result = subprocess.run([sys.executable, "-m", "stock_radar.observability.query", *arguments], env={**environment, "LOG_DIRECTORY": str(directory), "ERROR_LOOKUP_ID": environment_id}, capture_output=True, text=True)
     assert result.returncode == 0 and result.stderr == "", result.stderr
     for private in [REJECTED_MARKER, REJECTED_SECRET, secret, "Traceback"]:
         assert private not in result.stdout and private not in result.stderr
@@ -80,6 +80,35 @@ def check_corrupt_lookup(directory: Path, secret: str) -> None:
     assert run_lookup(directory, secret, "--limit", "2") == [3, 5]
     assert run_lookup(directory, secret, "--id", "lookup-a", "--limit", "3") == [3, 4, 6]
     assert run_lookup(directory / "missing", secret) == []
+    assert run_lookup(directory, secret, "--level", "ERROR") == [1, 5]
+    assert run_lookup(directory, secret, "--level", "WARNING") == [3]
+    assert run_lookup(directory, secret, "--id", "lookup-a", "--level", "WARNING") == [3]
+    assert run_lookup(directory, secret, "--id", "lookup-a", "--level", "ERROR") == []
+
+
+def write_level_logs(directory: Path) -> None:
+    directory.mkdir()
+    (directory / "events.jsonl.2").write_bytes(b"\n".join([event_line(1, "ERROR", request_id="lookup-a"), event_line(2, "WARNING", request_id="lookup-a")]) + b"\n")
+    (directory / "events.jsonl.1").write_bytes(b"\n".join([event_line(3, "ERROR", request_id="lookup-b"), event_line(4, "WARNING", error_id="lookup-a"), event_line(5, "INFO", receipt_id="lookup-a"), event_line(6, "ERROR", fingerprint="lookup-a")]) + b"\n")
+    (directory / "events.jsonl").write_bytes(b"\n".join([event_line(7, "WARNING"), event_line(8, "ERROR", receipt_id="lookup-a")]) + b"\n")
+
+
+def check_level_lookup(directory: Path, secret: str) -> None:
+    write_level_logs(directory)
+    assert run_lookup(directory, secret, "--level", "ERROR") == [1, 3, 6, 8]
+    assert run_lookup(directory, secret, "--level", "WARNING") == [2, 4, 7]
+    assert run_lookup(directory, secret, "--id", "lookup-a", "--level", "ERROR") == [1, 6, 8]
+    assert run_lookup(directory, secret, "--id", "lookup-a", "--level", "WARNING") == [2, 4]
+    assert run_lookup(directory, secret, "--id", "lookup-a", "--level", "ERROR", "--limit", "2") == [6, 8]
+    assert run_lookup(directory, secret, "--id", "lookup-a", "--level", "WARNING", "--limit", "1") == [4]
+    assert run_lookup(directory, secret, "--id", "lookup-b", "--level", "WARNING") == []
+    assert run_lookup(directory, secret, "--id", "missing", "--level", "ERROR") == []
+    assert run_lookup(directory, secret, "--id", "lookup-a") == [1, 2, 4, 5, 6, 8]
+    assert run_lookup(directory, secret) == [1, 2, 3, 4, 6, 7, 8]
+    assert run_lookup(directory, secret, "--level", "WARNING", environment_id="lookup-a") == [2, 4]
+    for invalid in ["INFO", "error"]:
+        rejected = subprocess.run([sys.executable, "-m", "stock_radar.observability.query", "--level", invalid], env={**os.environ, "LOG_DIRECTORY": str(directory)}, capture_output=True, text=True)
+        assert rejected.returncode == 2 and "invalid choice" in rejected.stderr and rejected.stdout == "", rejected.stderr
 
 
 def main() -> None:
@@ -150,6 +179,7 @@ def main() -> None:
         result = subprocess.run([sys.executable, "-m", "stock_radar.observability.query", "--id", error_id], env={**os.environ, "LOG_DIRECTORY": directory}, capture_output=True, text=True, check=True)
         assert error_id in result.stdout and secret not in result.stdout
         check_corrupt_lookup(Path(directory) / "corrupt", secret)
+        check_level_lookup(Path(directory) / "levels", secret)
         rotation = Path(directory) / "rotation"
         rotation.mkdir()
         handlers = [SharedRotatingHandler(rotation / "events.jsonl", maxBytes=600, backupCount=2, delay=True) for _ in range(2)]
@@ -170,7 +200,7 @@ def main() -> None:
         for path in [rotation / "events.jsonl", rotation / "events.jsonl.1", rotation / "events.jsonl.2"]:
             assert all(json.loads(line)["event"] == "rotation_check" for line in path.read_text().splitlines())
         configure_logging(None)
-    print("Observability checks passed: safe HTTP/MCP boundaries, correlation, concurrent isolation, metrics, webhook errors, durable lookup, corrupt-record tolerance and log-storage failure isolation.")
+    print("Observability checks passed: safe HTTP/MCP boundaries, correlation, concurrent isolation, metrics, webhook errors, durable lookup, corrupt-record tolerance, severity filter and log-storage failure isolation.")
 
 
 if __name__ == "__main__":
