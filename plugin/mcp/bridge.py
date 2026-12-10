@@ -261,6 +261,9 @@ async def check(endpoint: str, token: str) -> int:
 
 def main(arguments: list[str]) -> int:
     logging.basicConfig(stream=sys.stderr, level=logging.WARNING, format="%(name)s: %(message)s")
+    if arguments not in ([], ["--check"]):
+        print(f"{BRIDGE_NAME}: unknown arguments. Use no argument or --check.", file=sys.stderr)
+        return EXIT_CONFIGURATION
     try:
         endpoint = validate_endpoint(ENDPOINT)
         token = read_token()
@@ -269,9 +272,6 @@ def main(arguments: list[str]) -> int:
         return EXIT_CONFIGURATION
     if arguments == ["--check"]:
         return anyio.run(check, endpoint, token)
-    if arguments:
-        print(f"{BRIDGE_NAME}: unknown arguments. Use no argument or --check.", file=sys.stderr)
-        return EXIT_CONFIGURATION
     anyio.run(serve, endpoint, token)
     return 0
 

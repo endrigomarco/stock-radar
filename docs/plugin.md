@@ -119,6 +119,14 @@ only. Tool arguments are validated by the service, not by the bridge.
 | Tool errors | A result with `isError` from the service is passed through as it is |
 | Output | Standard output carries MCP only. Diagnostics go to the error stream and name the kind of failure and the HTTP status, never a token, a header or tool data |
 
+The bridge accepts either no argument, which starts the stdio bridge, or exactly `--check`. Any other
+argument list, including an unknown flag, a repeated `--check` or an extra argument next to it, is rejected
+first, before endpoint validation, the Keychain read or any connection. It stops with exit code 1, nothing on
+standard output and a fixed usage message on the error stream that never repeats the supplied arguments, so
+an argument error takes precedence over an invalid endpoint or a missing Keychain item. Checked on
+2026-12-10 only by `tests/check_bridge.py` in the Docker tests image with Python 3.13 and synthetic
+arguments; not checked natively on macOS or in Cowork.
+
 The endpoint is validated with the standard library before the Keychain is read and before any connection,
 without DNS lookups. It must be printable ASCII with no whitespace or control characters, use `https`, and
 contain no userinfo and no `?` or `#`, even empty. The host is a DNS name of labels with letters, digits and

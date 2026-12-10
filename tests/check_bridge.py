@@ -105,6 +105,19 @@ REJECTED_ENDPOINTS = (
 FIRST_CURSOR = f"{SECRET_MARKER}-cursor-1"
 SECOND_CURSOR = f"{SECRET_MARKER}-cursor-2"
 PAGINATED_ENDPOINT = f"https://{SECRET_MARKER}.example/mcp"
+UNSUPPORTED_ARGUMENTS = (
+    ["--bogus"],
+    ["--CHECK"],
+    ["check"],
+    ["--check="],
+    [""],
+    ["--check", "--check"],
+    ["--check", "extra"],
+    ["extra", "--check"],
+    ["--check", "--bogus", "--check"],
+    [f"--token={SYNTHETIC_TOKEN}"],
+    ["--check", f"--credential={SECRET_MARKER}"],
+)
 
 sys.path.insert(0, str(BRIDGE_DIRECTORY))
 
@@ -342,9 +355,33 @@ def check_startup_validation() -> None:
     assert bridge.read_token.__module__ == bridge.__name__
 
 
+def assert_usage_error(result: int, output: str, errors: str, arguments: list[str]) -> None:
+    assert result == bridge.EXIT_CONFIGURATION, f"{arguments!r} returned {result}"
+    assert output == ""
+    assert errors == f"{bridge.BRIDGE_NAME}: unknown arguments. Use no argument or --check.\n", errors
+    assert SYNTHETIC_TOKEN not in errors and SECRET_MARKER not in errors and "Keychain" not in errors
+
+
+def check_argument_validation() -> None:
+    original_endpoint = bridge.ENDPOINT
+    for arguments in UNSUPPORTED_ARGUMENTS:
+        for endpoint in (bridge.ENDPOINT, "http://synthetic.example/mcp", f"https://{SECRET_MARKER}@synthetic.example/mcp"):
+            calls: list[tuple] = []
+            result, output, errors = run_main(endpoint, arguments, calls)
+            assert_usage_error(result, output, errors, arguments)
+            assert calls == [], f"{arguments!r} reached credential or network work"
+    assert bridge.ENDPOINT == original_endpoint
+    completed = subprocess.run(
+        [sys.executable, "-I", "-B", str(BRIDGE_DIRECTORY / "bridge.py"), "--check", f"--token={SYNTHETIC_TOKEN}"],
+        capture_output=True, text=True, timeout=30, check=False,
+    )
+    assert_usage_error(completed.returncode, completed.stdout, completed.stderr, ["--check", "--token"])
+
+
 def check_configuration() -> None:
     check_endpoint_validation()
     check_startup_validation()
+    check_argument_validation()
     original = bridge.SECURITY_COMMAND
     bridge.SECURITY_COMMAND = "/nonexistent/security"
     try:
@@ -512,7 +549,7 @@ def main() -> None:
     assert foreign_authorization == [], "credentials followed a redirect to another origin"
     assert SYNTHETIC_TOKEN not in diagnostics and WRONG_TOKEN not in diagnostics and "Bearer" not in diagnostics
     assert "request failed" in diagnostics
-    print("Bridge checks passed: endpoint validation, discovery, check pagination, forwarding, tool errors, authentication, transport, redirects and diagnostics.")
+    print("Bridge checks passed: argument validation, endpoint validation, discovery, check pagination, forwarding, tool errors, authentication, transport, redirects and diagnostics.")
 
 
 if __name__ == "__main__":
