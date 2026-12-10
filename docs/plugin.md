@@ -130,6 +130,18 @@ message on the error stream that never repeats the URL or any part of it. Checke
 `tests/check_bridge.py` in the Docker tests image with Python 3.13 and synthetic endpoints; not checked
 natively on macOS, on Python 3.10 to 3.12 or in Cowork.
 
+`bridge.py --check` lists the tools within one service session and follows `nextCursor` until a page has
+none, also across pages without tools, then reports the sum of tools over all pages on the error stream. An
+empty-string cursor counts as a cursor. It requests at most 100 pages: a last page 100 passes, while a cursor
+on page 100 fails without a 101st request. A cursor already seen in the same check, either repeated at once
+or in a cycle, also fails. Both failures end with exit code 2, nothing on standard output, no success line
+and a fixed message on the error stream that never contains a cursor, the token, the endpoint or tool data.
+Transport failures keep their existing handling. Only `--check` follows cursors: during normal use each
+forwarded `tools/list` is still one request whose cursor and answer, `nextCursor` included, pass unchanged.
+Checked on 2026-12-10 only by `tests/check_bridge.py` in the Docker tests image with Python 3.13, synthetic
+loopback services and stand-in sessions; not checked natively on macOS, on Python 3.10 to 3.12, against the
+real service or in Cowork.
+
 The manifest starts `/bin/sh ${CLAUDE_PLUGIN_ROOT}/mcp/start.sh`. The launcher runs the bridge with the
 interpreter at `~/Library/Application Support/stock-radar/bridge/bin/python`, resolved from `$HOME`, so the
 package holds no personal path and does not depend on the PATH of the desktop app. When that environment is

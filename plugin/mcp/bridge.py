@@ -40,11 +40,18 @@ ENDPOINT_COMPONENTS_MESSAGE = "The Stock Radar endpoint must not include a query
 ENDPOINT_PARSE_MESSAGE = "The Stock Radar endpoint could not be parsed."
 ENDPOINT_HOST_MESSAGE = "The Stock Radar endpoint host is not valid."
 ENDPOINT_PORT_MESSAGE = "The Stock Radar endpoint port is not valid."
+MAX_CHECK_PAGES = 100
+CHECK_REPEATED_CURSOR_MESSAGE = "the tool catalog repeated a page cursor"
+CHECK_PAGE_LIMIT_MESSAGE = f"the tool catalog continued beyond {MAX_CHECK_PAGES} pages"
 
 logger = logging.getLogger(BRIDGE_NAME)
 
 
 class BridgeConfigurationError(Exception):
+    pass
+
+
+class CatalogPaginationError(Exception):
     pass
 
 
@@ -216,14 +223,39 @@ async def serve(endpoint: str, token: str) -> None:
         await bridge.run(read_stream, write_stream, bridge.create_initialization_options())
 
 
+async def count_catalog_tools(session: ClientSession) -> int:
+    total = 0
+    cursor: str | None = None
+    seen_cursors: set[str] = set()
+    for _ in range(MAX_CHECK_PAGES):
+        params = None if cursor is None else types.PaginatedRequestParams(cursor=cursor)
+        listed = await session.list_tools(params=params)
+        total += len(listed.tools)
+        cursor = listed.next_cursor
+        if cursor is None:
+            return total
+        if cursor in seen_cursors:
+            raise CatalogPaginationError(CHECK_REPEATED_CURSOR_MESSAGE)
+        seen_cursors.add(cursor)
+    raise CatalogPaginationError(CHECK_PAGE_LIMIT_MESSAGE)
+
+
 async def check(endpoint: str, token: str) -> int:
+    total = 0
+    pagination_failure: CatalogPaginationError | None = None
     try:
         async with remote_session(endpoint, token) as session:
-            listed = await session.list_tools()
+            try:
+                total = await count_catalog_tools(session)
+            except CatalogPaginationError as error:
+                pagination_failure = error
     except Exception as error:
         print(f"{BRIDGE_NAME}: check failed ({describe_failure(error)}).", file=sys.stderr)
         return EXIT_UNAVAILABLE
-    print(f"{BRIDGE_NAME}: check passed, {len(listed.tools)} tools discovered.", file=sys.stderr)
+    if pagination_failure is not None:
+        print(f"{BRIDGE_NAME}: check failed ({pagination_failure}).", file=sys.stderr)
+        return EXIT_UNAVAILABLE
+    print(f"{BRIDGE_NAME}: check passed, {total} tools discovered.", file=sys.stderr)
     return 0
 
 
