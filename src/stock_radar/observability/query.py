@@ -7,6 +7,8 @@ from pathlib import Path
 
 LOOKUP_KEYS = ("request_id", "error_id", "fingerprint", "receipt_id")
 DEFAULT_LEVELS = ("ERROR", "WARNING")
+OUTPUT_FORMATS = ("pretty", "jsonl")
+NO_MATCH_MESSAGE = "No matching events in retained logs."
 
 
 def parse_event(raw_line: bytes) -> dict | None:
@@ -36,25 +38,44 @@ def event_matches(event: dict, lookup_id: str, level: str | None) -> bool:
     return event.get("level") in DEFAULT_LEVELS
 
 
+def render_jsonl(event: dict) -> str | None:
+    try:
+        return json.dumps(event, separators=(",", ":"), allow_nan=False)
+    except ValueError:
+        return None
+
+
+def print_matches(matches: deque, output_format: str) -> None:
+    if output_format == "jsonl":
+        for line in matches:
+            print(line)
+        return
+    for event in matches:
+        print(json.dumps(event, indent=2))
+    if not matches:
+        print(NO_MATCH_MESSAGE)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--id", default=os.environ.get("ERROR_LOOKUP_ID", ""))
     parser.add_argument("--limit", type=int, default=30)
     parser.add_argument("--level", choices=DEFAULT_LEVELS)
+    parser.add_argument("--format", choices=OUTPUT_FORMATS, default="pretty")
     args = parser.parse_args()
     if not 1 <= args.limit <= 1000:
         parser.error("limit must be between 1 and 1000")
     directory = Path(os.environ.get("LOG_DIRECTORY", "/var/log/stock-radar"))
     files = [directory / f"events.jsonl.{index}" for index in range(5, 0, -1)] + [directory / "events.jsonl"]
-    events = deque(maxlen=args.limit)
+    matches = deque(maxlen=args.limit)
     for path in files:
         for event in read_events(path):
-            if event_matches(event, args.id, args.level):
-                events.append(event)
-    for event in events:
-        print(json.dumps(event, indent=2))
-    if not events:
-        print("No matching events in retained logs.")
+            if not event_matches(event, args.id, args.level):
+                continue
+            match = render_jsonl(event) if args.format == "jsonl" else event
+            if match is not None:
+                matches.append(match)
+    print_matches(matches, args.format)
 
 
 if __name__ == "__main__":

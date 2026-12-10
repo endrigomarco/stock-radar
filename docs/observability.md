@@ -45,6 +45,22 @@ docker compose --env-file .env run --rm --no-deps errors python -m stock_radar.o
 docker compose --env-file .env run --rm --no-deps errors python -m stock_radar.observability.query --id REPLACE_WITH_REQUEST_OR_ERROR_ID --level WARNING
 ```
 
+`--format` selects the output. `pretty` is the default and keeps the existing output: each event as
+indented JSON and, when nothing matches, the message `No matching events in retained logs.`. `jsonl`
+prints one compact JSON object per matching event on its own line, oldest to newest, with no
+informational text; when nothing matches, or the log files are absent, stdout is empty and the exit
+status is 0. Both formats apply the same ID, level and limit filters and the same skipping of invalid
+lines. In `jsonl` only, a matching event that cannot be written as strict JSON (for example a number
+that reads as NaN or Infinity, including an overflowing exponent) is skipped without being printed and
+does not count toward the limit; `pretty` still shows such events. Any other `--format` value is a
+usage error on stderr with exit status 2 and empty stdout. `make errors` does not forward the format,
+so override the `errors` service command. `-T` disables the pseudo-terminal so piped output stays one
+event per line:
+
+```sh
+docker compose --env-file .env run --rm --no-deps -T errors python -m stock_radar.observability.query --id REPLACE_WITH_REQUEST_OR_ERROR_ID --format jsonl
+```
+
 Replace `.env` with the same environment file used by the stack whose logs you want to read. That file
 sets `COMPOSE_PROJECT_NAME`, which selects the project and its retained log volume; a different file or
 project reads a different, possibly empty, volume.
