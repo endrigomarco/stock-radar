@@ -80,6 +80,23 @@ def check_provider_contract() -> None:
     valid = {"results": [{"symbol": "AAAA3", "currency": "BRL", "regularMarketPrice": 12.34, "regularMarketTime": "2026-03-16T13:20:00.000Z"}]}
     parsed = brapi.parse_quote(json.dumps(valid).encode(), "AAAA3", "BRL")
     assert parsed.price == Decimal("12.34") and parsed.quoted_at == at(3, 16, 10, 20)
+    assert isinstance(parsed.price, Decimal)
+    quote_fields = '"currency": "BRL", "regularMarketPrice": 12.34, "regularMarketTime": "2026-03-16T13:20:00.000Z"'
+    for literal in [
+        '{"results": [{"symbol": "AAAA3", ' + quote_fields + '}], "results": [{"symbol": "AAAA3", "currency": "BRL", "regularMarketPrice": 99.99, "regularMarketTime": "2026-03-16T13:20:00.000Z"}]}',
+        '{"results": [{"symbol": "ZZZZ9", "symbol": "AAAA3", ' + quote_fields + '}]}',
+        '{"results": [{"symbol": "AAAA3", "currency": "USD", ' + quote_fields + '}]}',
+        '{"results": [{"symbol": "AAAA3", "regularMarketPrice": 77.77, ' + quote_fields + '}]}',
+        '{"results": [{"symbol": "AAAA3", ' + quote_fields + ', "logo": {"url": "a", "url": "b"}}]}',
+        '{"meta": {"took": 1, "took": 2}, "results": [{"symbol": "AAAA3", ' + quote_fields + '}]}',
+    ]:
+        try:
+            brapi.parse_quote(literal.encode(), "AAAA3", "BRL")
+        except brapi.QuoteError as error:
+            assert error.code == "provider_invalid_json" and str(error) == "provider_invalid_json", str(error)
+            assert error.__cause__ is None and error.__suppress_context__
+        else:
+            raise AssertionError(f"Duplicate provider keys accepted: {literal}")
     for change, expected in [
         ({"symbol": "BBBB3"}, "provider_symbol_mismatch"), ({"currency": "USD"}, "provider_currency_mismatch"),
         ({"regularMarketPrice": -1}, "provider_invalid_price"), ({"regularMarketPrice": "12.34"}, "provider_invalid_price"),

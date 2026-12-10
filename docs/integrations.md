@@ -36,7 +36,10 @@ PETR4 and WEGE3 in the free dashboard. Requests from the Docker container remain
 
 The [quote endpoint](https://brapi.dev/docs/acoes) is `GET /api/quote/{ticker}` with
 `Authorization: Bearer <token>`. The client reads `symbol`, `currency`, `regularMarketPrice` and
-`regularMarketTime` (ISO 8601 UTC) from the single result and ignores every other field. The documentation
+`regularMarketTime` (ISO 8601 UTC) from the single result and ignores every other field. A response with a
+repeated key in any JSON object, including the top level, the quote and objects inside ignored fields, is
+rejected as `provider_invalid_json` without echoing the payload; ignoring a field does not exempt its
+objects from this check. Numbers are still parsed as `Decimal`. The documentation
 also allows a `token` query parameter; this project never uses it, so the key stays out of URLs.
 The [free plan](https://brapi.dev/pricing) lists one ticker per request, 15,000 requests per month, data
 refreshed every 30 minutes and one simultaneous request. Thirty instruments polled in 14 slots per session
