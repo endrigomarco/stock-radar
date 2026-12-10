@@ -1,6 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, time, timezone
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation, localcontext
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 from threading import Barrier, Thread
@@ -109,6 +109,28 @@ def check_provider_contract() -> None:
             assert error.code == expected, error.code
         else:
             raise AssertionError(f"Invalid provider payload accepted: {change}")
+
+    def price_body(literal: str) -> bytes:
+        return ('{"results": [{"symbol": "AAAA3", "currency": "BRL", "regularMarketPrice": ' + literal + ', "regularMarketTime": "2026-03-16T13:20:00.000Z"}]}').encode()
+
+    def assert_invalid_price(body: bytes) -> brapi.QuoteError:
+        try:
+            brapi.parse_quote(body, "AAAA3", "BRL")
+        except brapi.QuoteError as error:
+            assert error.code == "provider_invalid_price" and str(error) == "provider_invalid_price", str(error)
+            assert error.__cause__ is None and (error.__context__ is None or error.__suppress_context__)
+            return error
+        raise AssertionError(f"Invalid rounded price accepted: {body!r}")
+
+    for literal in ["9999999999999999.999999999", "0.000000001"]:
+        assert assert_invalid_price(price_body(literal)).__context__ is None
+    for literal in ["12.12345678", "9999999999999999.99999999"]:
+        rounded = brapi.parse_quote(price_body(literal), "AAAA3", "BRL").price
+        assert rounded == Decimal(literal) and str(rounded) == literal, rounded
+    with localcontext() as context:
+        context.prec = 4
+        assert isinstance(assert_invalid_price(price_body("12.12345678")).__context__, InvalidOperation)
+    assert brapi.parse_quote(price_body("12.12345678"), "AAAA3", "BRL").price == Decimal("12.12345678")
     seen = []
 
     class Handler(BaseHTTPRequestHandler):
