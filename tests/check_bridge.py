@@ -1,4 +1,6 @@
+import io
 import json
+import logging
 import os
 import socket
 import subprocess
@@ -6,7 +8,7 @@ import sys
 import tempfile
 import threading
 import time
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import asynccontextmanager, contextmanager, redirect_stderr, redirect_stdout
 from pathlib import Path
 
 import anyio
@@ -24,6 +26,81 @@ PLUGIN_DIRECTORY = Path(os.environ.get("BRIDGE_PLUGIN_DIRECTORY", "/plugin"))
 BRIDGE_DIRECTORY = PLUGIN_DIRECTORY / "mcp"
 SYNTHETIC_TOKEN = "synthetic-reader-token-for-bridge-checks-only"
 WRONG_TOKEN = "synthetic-wrong-token-for-bridge-checks-only"
+SECRET_MARKER = "synthetic-secret-marker"
+ACCEPTED_ENDPOINTS = (
+    "https://synthetic.example/mcp",
+    "https://synthetic.example",
+    "https://synthetic-host.example:1/mcp",
+    "https://synthetic-host.example:443/nested/mcp/path",
+    "https://synthetic-host.example:65535/mcp",
+    "https://synthetic-host.example:08444/mcp",
+    "https://a.b-c.d1.example:8444/mcp",
+    "https://127.0.0.1:8444/mcp",
+    "https://[::1]:8444/mcp",
+    "https://[::1]/mcp",
+    "https://[2001:db8::1]:443/mcp",
+)
+LONG_LABEL = "a" * 64
+LONG_HOSTNAME = ".".join(["a" * 63] * 4)
+REJECTED_ENDPOINTS = (
+    "",
+    "http://synthetic.example/mcp",
+    "synthetic.example/mcp",
+    "ftp://synthetic.example/mcp",
+    "https:///mcp",
+    f"https://synthetic.example/mcp?token={SECRET_MARKER}",
+    "https://synthetic.example/mcp?",
+    f"https://synthetic.example/mcp#{SECRET_MARKER}",
+    "https://synthetic.example/mcp#",
+    f"https://synthetic.example?{SECRET_MARKER}",
+    " https://synthetic.example/mcp",
+    "https://synthetic.example/mcp ",
+    "\thttps://synthetic.example/mcp",
+    "https://synthetic.example/mcp\n",
+    "https://synthetic\t.example/mcp",
+    "https://synthetic.example/m cp",
+    "https://synthetic.example\x00/mcp",
+    "https://synthetic.example/mcp\x7f",
+    "https://@synthetic.example/mcp",
+    "https://:@synthetic.example/mcp",
+    f"https://{SECRET_MARKER}@synthetic.example/mcp",
+    f"https://user:{SECRET_MARKER}@synthetic.example/mcp",
+    "https://synthetic.example:/mcp",
+    "https://synthetic.example:0/mcp",
+    "https://synthetic.example:65536/mcp",
+    "https://synthetic.example:99999/mcp",
+    "https://synthetic.example:-1/mcp",
+    "https://synthetic.example:+443/mcp",
+    "https://synthetic.example:8_443/mcp",
+    "https://synthetic.example:44a/mcp",
+    "https://synthetic.example:443:443/mcp",
+    "https://synthetic.example:\uff14\uff14\uff13/mcp",
+    "https://synthetic_host.example/mcp",
+    "https://-synthetic.example/mcp",
+    "https://synthetic-.example/mcp",
+    "https://synthetic..example/mcp",
+    "https://.synthetic.example/mcp",
+    "https://synthetic.example./mcp",
+    f"https://{LONG_LABEL}.example/mcp",
+    f"https://{LONG_HOSTNAME}/mcp",
+    "https://256.1.1.1/mcp",
+    "https://1.2.3/mcp",
+    "https://01.2.3.4/mcp",
+    "https://synthetic%2Eexample/mcp",
+    "https://synth\u00e9tic.example/mcp",
+    "https://synthetic\uff0eexample/mcp",
+    "https://[::1/mcp",
+    "https://::1]/mcp",
+    "https://[::1]x/mcp",
+    "https://[]/mcp",
+    "https://[not-ipv6]/mcp",
+    "https://[::1]:/mcp",
+    "https://[::1]:65536/mcp",
+    "https://[127.0.0.1]/mcp",
+    "https://[fe80::1%25eth0]/mcp",
+    "https://[::1]]/mcp",
+    "https://[[::1]]/mcp",
+)
 
 sys.path.insert(0, str(BRIDGE_DIRECTORY))
 
@@ -164,14 +241,85 @@ async def check_failures(endpoint: str, closed_endpoint: str, redirect_endpoint:
         await expect_failure(session)
 
 
-def check_configuration() -> None:
+def assert_safe_message(message: str, endpoint: str) -> None:
+    assert SECRET_MARKER not in message, "diagnostic disclosed a synthetic secret"
+    assert "Traceback" not in message and "Bearer" not in message
+    assert not endpoint.strip() or endpoint.strip() not in message, "diagnostic echoed a rejected endpoint"
+
+
+def check_endpoint_validation() -> None:
     assert bridge.validate_endpoint(bridge.ENDPOINT) == bridge.ENDPOINT
-    for rejected in ("http://synthetic.example/mcp", "https://user:secret@synthetic.example/mcp", "synthetic.example/mcp", ""):
+    for accepted in ACCEPTED_ENDPOINTS:
+        assert bridge.validate_endpoint(accepted) == accepted, accepted
+    for index, rejected in enumerate(REJECTED_ENDPOINTS):
         try:
             bridge.validate_endpoint(rejected)
-        except bridge.BridgeConfigurationError:
+        except bridge.BridgeConfigurationError as error:
+            assert error.__cause__ is None and (error.__context__ is None or error.__suppress_context__)
+            assert_safe_message(str(error), rejected)
             continue
-        raise AssertionError(f"accepted endpoint {rejected}")
+        raise AssertionError(f"accepted rejected endpoint fixture {index}")
+
+
+@contextmanager
+def startup_spies(calls: list[tuple]):
+    originals = (bridge.ENDPOINT, bridge.read_token, bridge.check, bridge.serve)
+    root = logging.getLogger()
+    root_state = (list(root.handlers), root.level)
+
+    def read_token() -> str:
+        calls.append(("read_token",))
+        return SYNTHETIC_TOKEN
+
+    async def check(endpoint: str, token: str) -> int:
+        calls.append(("check", endpoint, token))
+        return 0
+
+    async def serve(endpoint: str, token: str) -> None:
+        calls.append(("serve", endpoint, token))
+
+    bridge.read_token, bridge.check, bridge.serve = read_token, check, serve
+    try:
+        yield
+    finally:
+        bridge.ENDPOINT, bridge.read_token, bridge.check, bridge.serve = originals
+        root.handlers[:] = root_state[0]
+        root.setLevel(root_state[1])
+
+
+def run_main(endpoint: str, arguments: list[str], calls: list[tuple]) -> tuple[int, str, str]:
+    output, errors = io.StringIO(), io.StringIO()
+    with startup_spies(calls), redirect_stdout(output), redirect_stderr(errors):
+        bridge.ENDPOINT = endpoint
+        result = bridge.main(arguments)
+    return result, output.getvalue(), errors.getvalue()
+
+
+def check_startup_validation() -> None:
+    original_endpoint = bridge.ENDPOINT
+    for index, rejected in enumerate(REJECTED_ENDPOINTS):
+        for arguments in (["--check"], []):
+            calls: list[tuple] = []
+            result, output, errors = run_main(rejected, arguments, calls)
+            assert result == bridge.EXIT_CONFIGURATION, f"fixture {index} returned {result}"
+            assert calls == [], f"fixture {index} reached credential or network work"
+            assert output == ""
+            assert errors.startswith(f"{bridge.BRIDGE_NAME}: ")
+            assert_safe_message(errors, rejected)
+    for accepted in (bridge.ENDPOINT, "https://synthetic.example/mcp", "https://synthetic.example:8444/nested/mcp"):
+        calls = []
+        assert run_main(accepted, ["--check"], calls) == (0, "", "")
+        assert calls == [("read_token",), ("check", accepted, SYNTHETIC_TOKEN)]
+        calls = []
+        assert run_main(accepted, [], calls) == (0, "", "")
+        assert calls == [("read_token",), ("serve", accepted, SYNTHETIC_TOKEN)]
+    assert bridge.ENDPOINT == original_endpoint
+    assert bridge.read_token.__module__ == bridge.__name__
+
+
+def check_configuration() -> None:
+    check_endpoint_validation()
+    check_startup_validation()
     original = bridge.SECURITY_COMMAND
     bridge.SECURITY_COMMAND = "/nonexistent/security"
     try:
@@ -211,7 +359,7 @@ def main() -> None:
     assert foreign_authorization == [], "credentials followed a redirect to another origin"
     assert SYNTHETIC_TOKEN not in diagnostics and WRONG_TOKEN not in diagnostics and "Bearer" not in diagnostics
     assert "request failed" in diagnostics
-    print("Bridge checks passed: discovery, forwarding, tool errors, authentication, transport, redirects and diagnostics.")
+    print("Bridge checks passed: endpoint validation, discovery, forwarding, tool errors, authentication, transport, redirects and diagnostics.")
 
 
 if __name__ == "__main__":

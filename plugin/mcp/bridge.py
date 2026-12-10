@@ -1,9 +1,11 @@
+import ipaddress
 import logging
+import re
 import subprocess
 import sys
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from urllib.parse import urlsplit
+from urllib.parse import SplitResult, urlsplit
 
 import anyio
 import httpx2
@@ -26,6 +28,18 @@ MAX_TOKEN_LENGTH = 512
 UNAVAILABLE_CODE = -32001
 EXIT_CONFIGURATION = 1
 EXIT_UNAVAILABLE = 2
+MIN_PORT = 1
+MAX_PORT = 65535
+MAX_PORT_DIGITS = 5
+MAX_HOSTNAME_LENGTH = 253
+HOST_LABEL_PATTERN = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?")
+PORT_PATTERN = re.compile(r"[0-9]+")
+ENDPOINT_SCHEME_MESSAGE = "The Stock Radar endpoint must be an https URL without credentials."
+ENDPOINT_CHARACTERS_MESSAGE = "The Stock Radar endpoint contains characters that are not allowed."
+ENDPOINT_COMPONENTS_MESSAGE = "The Stock Radar endpoint must not include a query or fragment."
+ENDPOINT_PARSE_MESSAGE = "The Stock Radar endpoint could not be parsed."
+ENDPOINT_HOST_MESSAGE = "The Stock Radar endpoint host is not valid."
+ENDPOINT_PORT_MESSAGE = "The Stock Radar endpoint port is not valid."
 
 logger = logging.getLogger(BRIDGE_NAME)
 
@@ -34,10 +48,80 @@ class BridgeConfigurationError(Exception):
     pass
 
 
+def validate_endpoint_characters(endpoint: str) -> None:
+    if not endpoint or not endpoint.isascii() or not endpoint.isprintable() or any(c.isspace() for c in endpoint):
+        raise BridgeConfigurationError(ENDPOINT_CHARACTERS_MESSAGE)
+    if "?" in endpoint or "#" in endpoint:
+        raise BridgeConfigurationError(ENDPOINT_COMPONENTS_MESSAGE)
+
+
+def parse_endpoint(endpoint: str) -> SplitResult:
+    try:
+        return urlsplit(endpoint)
+    except ValueError:
+        raise BridgeConfigurationError(ENDPOINT_PARSE_MESSAGE) from None
+
+
+def validate_ipv6_host(host: str) -> None:
+    if "%" in host:
+        raise BridgeConfigurationError(ENDPOINT_HOST_MESSAGE)
+    try:
+        ipaddress.IPv6Address(host)
+    except ValueError:
+        raise BridgeConfigurationError(ENDPOINT_HOST_MESSAGE) from None
+
+
+def validate_hostname(host: str) -> None:
+    labels = host.split(".")
+    if len(host) > MAX_HOSTNAME_LENGTH or not all(HOST_LABEL_PATTERN.fullmatch(label) for label in labels):
+        raise BridgeConfigurationError(ENDPOINT_HOST_MESSAGE)
+    if not labels[-1].isdigit():
+        return
+    try:
+        ipaddress.IPv4Address(host)
+    except ValueError:
+        raise BridgeConfigurationError(ENDPOINT_HOST_MESSAGE) from None
+
+
+def validate_port(port: str) -> None:
+    significant = port.lstrip("0")
+    if not PORT_PATTERN.fullmatch(port) or len(significant) > MAX_PORT_DIGITS:
+        raise BridgeConfigurationError(ENDPOINT_PORT_MESSAGE)
+    if not MIN_PORT <= int(significant or "0") <= MAX_PORT:
+        raise BridgeConfigurationError(ENDPOINT_PORT_MESSAGE)
+
+
+def split_bracketed_authority(netloc: str) -> str:
+    host, closing, remainder = netloc[1:].partition("]")
+    if not closing or (remainder and not remainder.startswith(":")):
+        raise BridgeConfigurationError(ENDPOINT_HOST_MESSAGE)
+    validate_ipv6_host(host)
+    return remainder
+
+
+def split_plain_authority(netloc: str) -> str:
+    host, separator, port = netloc.partition(":")
+    validate_hostname(host)
+    return separator + port
+
+
+def validate_authority(netloc: str) -> None:
+    if "@" in netloc:
+        raise BridgeConfigurationError(ENDPOINT_SCHEME_MESSAGE)
+    if netloc.startswith("["):
+        remainder = split_bracketed_authority(netloc)
+    else:
+        remainder = split_plain_authority(netloc)
+    if remainder:
+        validate_port(remainder[1:])
+
+
 def validate_endpoint(endpoint: str) -> str:
-    parts = urlsplit(endpoint)
-    if parts.scheme != "https" or not parts.hostname or parts.username or parts.password:
-        raise BridgeConfigurationError("The Stock Radar endpoint must be an https URL without credentials.")
+    validate_endpoint_characters(endpoint)
+    parts = parse_endpoint(endpoint)
+    if parts.scheme != "https":
+        raise BridgeConfigurationError(ENDPOINT_SCHEME_MESSAGE)
+    validate_authority(parts.netloc)
     return endpoint
 
 

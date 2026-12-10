@@ -109,7 +109,7 @@ only. Tool arguments are validated by the service, not by the bridge.
 
 | Property | Behaviour |
 |---|---|
-| Endpoint | Fixed constant in `bridge.py`, required to be `https` without embedded credentials |
+| Endpoint | Fixed constant in `bridge.py`, required to be `https` without embedded credentials, query, fragment, whitespace or invalid host and port; checked before the Keychain read, see below |
 | TLS | Certificate validation on; no option to disable it |
 | Timeouts | 10 seconds to connect, 60 seconds to read |
 | Redirects | The SDK follows a redirect only within the same origin; a redirect elsewhere fails the call and the credential is not sent there |
@@ -118,6 +118,17 @@ only. Tool arguments are validated by the service, not by the bridge.
 | Failures | Refused token, unreachable service, timeout or redirect become an MCP error with code -32001, never a tool result |
 | Tool errors | A result with `isError` from the service is passed through as it is |
 | Output | Standard output carries MCP only. Diagnostics go to the error stream and name the kind of failure and the HTTP status, never a token, a header or tool data |
+
+The endpoint is validated with the standard library before the Keychain is read and before any connection,
+without DNS lookups. It must be printable ASCII with no whitespace or control characters, use `https`, and
+contain no userinfo and no `?` or `#`, even empty. The host is a DNS name of labels with letters, digits and
+interior hyphens, up to 63 characters per label and 253 in total, with no empty label or trailing dot; a
+dotted IPv4 address in strict form; or a bracketed IPv6 address without a zone. An explicit port is ASCII
+digits with a value from 1 to 65535; leading zeros are accepted. An accepted endpoint is used unchanged,
+path included. A rejected endpoint stops the bridge with exit code 1, nothing on standard output and a fixed
+message on the error stream that never repeats the URL or any part of it. Checked on 2026-12-10 only by
+`tests/check_bridge.py` in the Docker tests image with Python 3.13 and synthetic endpoints; not checked
+natively on macOS, on Python 3.10 to 3.12 or in Cowork.
 
 The manifest starts `/bin/sh ${CLAUDE_PLUGIN_ROOT}/mcp/start.sh`. The launcher runs the bridge with the
 interpreter at `~/Library/Application Support/stock-radar/bridge/bin/python`, resolved from `$HOME`, so the
