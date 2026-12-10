@@ -1,8 +1,37 @@
 import argparse
 from collections import deque
+from collections.abc import Iterator
 import json
 import os
 from pathlib import Path
+
+LOOKUP_KEYS = ("request_id", "error_id", "fingerprint", "receipt_id")
+DEFAULT_LEVELS = ("ERROR", "WARNING")
+
+
+def parse_event(raw_line: bytes) -> dict | None:
+    try:
+        event = json.loads(raw_line.decode("utf-8"))
+    except (ValueError, RecursionError):
+        return None
+    return event if isinstance(event, dict) else None
+
+
+def read_events(path: Path) -> Iterator[dict]:
+    try:
+        with path.open("rb") as stream:
+            for raw_line in stream:
+                event = parse_event(raw_line)
+                if event is not None:
+                    yield event
+    except FileNotFoundError:
+        return
+
+
+def event_matches(event: dict, lookup_id: str) -> bool:
+    if lookup_id:
+        return any(event.get(key) == lookup_id for key in LOOKUP_KEYS)
+    return event.get("level") in DEFAULT_LEVELS
 
 
 def main() -> None:
@@ -16,18 +45,9 @@ def main() -> None:
     files = [directory / f"events.jsonl.{index}" for index in range(5, 0, -1)] + [directory / "events.jsonl"]
     events = deque(maxlen=args.limit)
     for path in files:
-        try:
-            with path.open() as stream:
-                for line in stream:
-                    try:
-                        event = json.loads(line)
-                    except json.JSONDecodeError:
-                        continue
-                    matches = args.id in {event.get(key) for key in ("request_id", "error_id", "fingerprint", "receipt_id")} if args.id else event.get("level") in {"ERROR", "WARNING"}
-                    if matches:
-                        events.append(event)
-        except FileNotFoundError:
-            continue
+        for event in read_events(path):
+            if event_matches(event, args.id):
+                events.append(event)
     for event in events:
         print(json.dumps(event, indent=2))
     if not events:

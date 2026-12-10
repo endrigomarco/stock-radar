@@ -21,6 +21,67 @@ from stock_radar.services.webhooks import WebhookService, process_receipt
 from stock_radar.settings import Settings
 
 
+REJECTED_MARKER = "REJECTED_RECORD_MARKER_SHOULD_NOT_APPEAR"
+REJECTED_SECRET = "SYNTHETIC_SECRET_IN_REJECTED_LINE"
+
+
+def event_line(sequence: int, level: str, **fields: object) -> bytes:
+    return json.dumps({"sequence": sequence, "level": level, **fields}).encode()
+
+
+def rejected_lines(secret: str) -> list[bytes]:
+    marker = f"{REJECTED_MARKER} {REJECTED_SECRET} {secret}".encode()
+    plausible = b'{"level": "ERROR", "request_id": "lookup-a", "sequence": 99, "note": "' + marker + b' \xff\xfe"}'
+    return [
+        b'{"level": "ERROR", "request_id": "lookup-a", "note": "' + marker + b'"',
+        b'[1, "' + marker + b'"]',
+        b"42",
+        b"null",
+        b'"' + marker + b'"',
+        plausible,
+        json.dumps({"level": ["ERROR"], "request_id": ["lookup-a"], "error_id": {"lookup-a": 1}, "note": marker.decode()}).encode(),
+        b'{"level": "ERROR", "request_id": "lookup-a", "note": "' + marker + b'", "count": ' + b"9" * 5000 + b"}",
+        b'{"level": "ERROR", "request_id": "lookup-a", "note": "' + marker + b'", "nested": ' + b"[" * 100000 + b"]" * 100000 + b"}",
+    ]
+
+
+def write_corrupt_logs(directory: Path, secret: str) -> None:
+    rejected = rejected_lines(secret)
+    directory.mkdir()
+    (directory / "events.jsonl.3").write_bytes(b"\n".join([*rejected, event_line(1, "ERROR"), event_line(2, "INFO", request_id="lookup-a")]) + b"\n")
+    (directory / "events.jsonl.2").write_bytes(b"")
+    (directory / "events.jsonl.1").write_bytes(b"\n".join([event_line(3, "WARNING", fingerprint="lookup-a"), rejected[5], rejected[1], event_line(4, "INFO", receipt_id="lookup-a")]) + b"\n")
+    (directory / "events.jsonl").write_bytes(b"\n".join([event_line(5, "ERROR"), rejected[0], rejected[6], event_line(6, "INFO", error_id="lookup-a")]))
+
+
+def run_lookup(directory: Path, secret: str, *arguments: str) -> list[int]:
+    environment = {key: value for key, value in os.environ.items() if key != "ERROR_LOOKUP_ID"}
+    result = subprocess.run([sys.executable, "-m", "stock_radar.observability.query", *arguments], env={**environment, "LOG_DIRECTORY": str(directory)}, capture_output=True, text=True)
+    assert result.returncode == 0 and result.stderr == "", result.stderr
+    for private in [REJECTED_MARKER, REJECTED_SECRET, secret, "Traceback"]:
+        assert private not in result.stdout and private not in result.stderr
+    if result.stdout == "No matching events in retained logs.\n":
+        return []
+    decoder = json.JSONDecoder()
+    sequences = []
+    position = 0
+    while position < len(result.stdout.rstrip()):
+        event, position = decoder.raw_decode(result.stdout, position)
+        sequences.append(event["sequence"])
+        position += len(result.stdout[position:]) - len(result.stdout[position:].lstrip())
+    return sequences
+
+
+def check_corrupt_lookup(directory: Path, secret: str) -> None:
+    write_corrupt_logs(directory, secret)
+    assert all(secret.encode() in line for line in rejected_lines(secret) if line not in (b"42", b"null"))
+    assert run_lookup(directory, secret) == [1, 3, 5]
+    assert run_lookup(directory, secret, "--id", "lookup-a") == [2, 3, 4, 6]
+    assert run_lookup(directory, secret, "--limit", "2") == [3, 5]
+    assert run_lookup(directory, secret, "--id", "lookup-a", "--limit", "3") == [3, 4, 6]
+    assert run_lookup(directory / "missing", secret) == []
+
+
 def main() -> None:
     secret = "SENSITIVE_TEST_MARKER_DO_NOT_LOG"
     settings = Settings.from_environment()
@@ -88,6 +149,7 @@ def main() -> None:
             assert private not in retained
         result = subprocess.run([sys.executable, "-m", "stock_radar.observability.query", "--id", error_id], env={**os.environ, "LOG_DIRECTORY": directory}, capture_output=True, text=True, check=True)
         assert error_id in result.stdout and secret not in result.stdout
+        check_corrupt_lookup(Path(directory) / "corrupt", secret)
         rotation = Path(directory) / "rotation"
         rotation.mkdir()
         handlers = [SharedRotatingHandler(rotation / "events.jsonl", maxBytes=600, backupCount=2, delay=True) for _ in range(2)]
@@ -108,7 +170,7 @@ def main() -> None:
         for path in [rotation / "events.jsonl", rotation / "events.jsonl.1", rotation / "events.jsonl.2"]:
             assert all(json.loads(line)["event"] == "rotation_check" for line in path.read_text().splitlines())
         configure_logging(None)
-    print("Observability checks passed: safe HTTP/MCP boundaries, correlation, concurrent isolation, metrics, webhook errors, durable lookup and log-storage failure isolation.")
+    print("Observability checks passed: safe HTTP/MCP boundaries, correlation, concurrent isolation, metrics, webhook errors, durable lookup, corrupt-record tolerance and log-storage failure isolation.")
 
 
 if __name__ == "__main__":

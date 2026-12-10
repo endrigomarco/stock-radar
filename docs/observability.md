@@ -30,6 +30,8 @@ error IDs, webhook receipt IDs or error fingerprints and includes matching infor
 Use the actual identifier without angle brackets. It runs an on-demand Docker container with read-only
 access to the log volume and no database/API credentials. It works while the API is stopped, provided
 its runtime image has been built. ENV_FILE selects the same Compose project and volume as other commands.
+Lookup skips retained lines that are not valid UTF-8, cannot be parsed as JSON or are not JSON objects,
+then continues with later lines and files. Skipped lines are neither printed nor counted.
 
 Each captured failure has an occurrence-specific `error_id` and a fingerprint derived from exception type
 and stack locations. Fingerprints group repeated failures at the same code locations and may change after
