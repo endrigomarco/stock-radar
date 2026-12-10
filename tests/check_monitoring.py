@@ -1,5 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
-from datetime import date, datetime, time, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal, InvalidOperation, localcontext
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
@@ -109,6 +109,24 @@ def check_provider_contract() -> None:
             assert error.code == expected, error.code
         else:
             raise AssertionError(f"Invalid provider payload accepted: {change}")
+    for timestamp in ["0001-01-01T00:00:00+01:00", "9999-12-31T23:59:59-01:00", "2026-13-40T25:61:00Z", "not-a-timestamp", "2026-03-16T13:20:00"]:
+        body = json.dumps({"results": [valid["results"][0] | {"regularMarketTime": timestamp}]}).encode()
+        try:
+            brapi.parse_quote(body, "AAAA3", "BRL")
+        except brapi.QuoteError as error:
+            assert error.code == "provider_invalid_timestamp" and str(error) == "provider_invalid_timestamp", str(error)
+            assert error.__cause__ is None and (error.__context__ is None or error.__suppress_context__)
+        else:
+            raise AssertionError(f"Invalid provider timestamp accepted: {timestamp}")
+    for timestamp, expected in [
+        ("2026-03-16T10:20:00+03:00", datetime(2026, 3, 16, 7, 20, tzinfo=timezone.utc)),
+        ("2026-03-16T22:20:00-03:00", datetime(2026, 3, 17, 1, 20, tzinfo=timezone.utc)),
+        ("0001-01-01T00:00:00-01:00", datetime(1, 1, 1, 1, 0, tzinfo=timezone.utc)),
+        ("9999-12-31T23:59:59+01:00", datetime(9999, 12, 31, 22, 59, 59, tzinfo=timezone.utc)),
+    ]:
+        body = json.dumps({"results": [valid["results"][0] | {"regularMarketTime": timestamp}]}).encode()
+        quoted_at = brapi.parse_quote(body, "AAAA3", "BRL").quoted_at
+        assert quoted_at == expected and quoted_at.utcoffset() == timedelta(0), quoted_at
 
     def price_body(literal: str) -> bytes:
         return ('{"results": [{"symbol": "AAAA3", "currency": "BRL", "regularMarketPrice": ' + literal + ', "regularMarketTime": "2026-03-16T13:20:00.000Z"}]}').encode()

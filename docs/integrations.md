@@ -42,8 +42,11 @@ rejected as `provider_invalid_json` without echoing the payload; ignoring a fiel
 objects from this check. Numbers are still parsed as `Decimal`. `regularMarketPrice` must be a finite
 number strictly between zero and 10^16, then it is rounded to eight decimal places with the active decimal
 context and checked against the same bounds again. A price that rounds to zero or to 10^16, or whose rounding
-raises a decimal error, is rejected as `provider_invalid_price` without echoing the error. The documentation
-also allows a `token` query parameter; this project never uses it, so the key stays out of URLs.
+raises a decimal error, is rejected as `provider_invalid_price` without echoing the error.
+`regularMarketTime` must be an ISO 8601 string with an explicit offset; any positive or negative offset is
+normalized to UTC. A malformed or naive timestamp, or one whose offset moves it outside the representable
+date range when converted to UTC, is rejected as `provider_invalid_timestamp` without echoing the error.
+The documentation also allows a `token` query parameter; this project never uses it, so the key stays out of URLs.
 The [free plan](https://brapi.dev/pricing) lists one ticker per request, 15,000 requests per month, data
 refreshed every 30 minutes and one simultaneous request. Thirty instruments polled in 14 slots per session
 use roughly 8,800 requests in a month of 21 sessions. Calls are sequential with a 10 second timeout,
