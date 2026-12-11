@@ -1,6 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
-from datetime import date, datetime, time, timezone
-from decimal import Decimal
+from datetime import date, datetime, time, timedelta, timezone
+from decimal import Decimal, InvalidOperation, localcontext
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 from threading import Barrier, Thread
@@ -80,6 +80,23 @@ def check_provider_contract() -> None:
     valid = {"results": [{"symbol": "AAAA3", "currency": "BRL", "regularMarketPrice": 12.34, "regularMarketTime": "2026-03-16T13:20:00.000Z"}]}
     parsed = brapi.parse_quote(json.dumps(valid).encode(), "AAAA3", "BRL")
     assert parsed.price == Decimal("12.34") and parsed.quoted_at == at(3, 16, 10, 20)
+    assert isinstance(parsed.price, Decimal)
+    quote_fields = '"currency": "BRL", "regularMarketPrice": 12.34, "regularMarketTime": "2026-03-16T13:20:00.000Z"'
+    for literal in [
+        '{"results": [{"symbol": "AAAA3", ' + quote_fields + '}], "results": [{"symbol": "AAAA3", "currency": "BRL", "regularMarketPrice": 99.99, "regularMarketTime": "2026-03-16T13:20:00.000Z"}]}',
+        '{"results": [{"symbol": "ZZZZ9", "symbol": "AAAA3", ' + quote_fields + '}]}',
+        '{"results": [{"symbol": "AAAA3", "currency": "USD", ' + quote_fields + '}]}',
+        '{"results": [{"symbol": "AAAA3", "regularMarketPrice": 77.77, ' + quote_fields + '}]}',
+        '{"results": [{"symbol": "AAAA3", ' + quote_fields + ', "logo": {"url": "a", "url": "b"}}]}',
+        '{"meta": {"took": 1, "took": 2}, "results": [{"symbol": "AAAA3", ' + quote_fields + '}]}',
+    ]:
+        try:
+            brapi.parse_quote(literal.encode(), "AAAA3", "BRL")
+        except brapi.QuoteError as error:
+            assert error.code == "provider_invalid_json" and str(error) == "provider_invalid_json", str(error)
+            assert error.__cause__ is None and error.__suppress_context__
+        else:
+            raise AssertionError(f"Duplicate provider keys accepted: {literal}")
     for change, expected in [
         ({"symbol": "BBBB3"}, "provider_symbol_mismatch"), ({"currency": "USD"}, "provider_currency_mismatch"),
         ({"regularMarketPrice": -1}, "provider_invalid_price"), ({"regularMarketPrice": "12.34"}, "provider_invalid_price"),
@@ -92,6 +109,46 @@ def check_provider_contract() -> None:
             assert error.code == expected, error.code
         else:
             raise AssertionError(f"Invalid provider payload accepted: {change}")
+    for timestamp in ["0001-01-01T00:00:00+01:00", "9999-12-31T23:59:59-01:00", "2026-13-40T25:61:00Z", "not-a-timestamp", "2026-03-16T13:20:00"]:
+        body = json.dumps({"results": [valid["results"][0] | {"regularMarketTime": timestamp}]}).encode()
+        try:
+            brapi.parse_quote(body, "AAAA3", "BRL")
+        except brapi.QuoteError as error:
+            assert error.code == "provider_invalid_timestamp" and str(error) == "provider_invalid_timestamp", str(error)
+            assert error.__cause__ is None and (error.__context__ is None or error.__suppress_context__)
+        else:
+            raise AssertionError(f"Invalid provider timestamp accepted: {timestamp}")
+    for timestamp, expected in [
+        ("2026-03-16T10:20:00+03:00", datetime(2026, 3, 16, 7, 20, tzinfo=timezone.utc)),
+        ("2026-03-16T22:20:00-03:00", datetime(2026, 3, 17, 1, 20, tzinfo=timezone.utc)),
+        ("0001-01-01T00:00:00-01:00", datetime(1, 1, 1, 1, 0, tzinfo=timezone.utc)),
+        ("9999-12-31T23:59:59+01:00", datetime(9999, 12, 31, 22, 59, 59, tzinfo=timezone.utc)),
+    ]:
+        body = json.dumps({"results": [valid["results"][0] | {"regularMarketTime": timestamp}]}).encode()
+        quoted_at = brapi.parse_quote(body, "AAAA3", "BRL").quoted_at
+        assert quoted_at == expected and quoted_at.utcoffset() == timedelta(0), quoted_at
+
+    def price_body(literal: str) -> bytes:
+        return ('{"results": [{"symbol": "AAAA3", "currency": "BRL", "regularMarketPrice": ' + literal + ', "regularMarketTime": "2026-03-16T13:20:00.000Z"}]}').encode()
+
+    def assert_invalid_price(body: bytes) -> brapi.QuoteError:
+        try:
+            brapi.parse_quote(body, "AAAA3", "BRL")
+        except brapi.QuoteError as error:
+            assert error.code == "provider_invalid_price" and str(error) == "provider_invalid_price", str(error)
+            assert error.__cause__ is None and (error.__context__ is None or error.__suppress_context__)
+            return error
+        raise AssertionError(f"Invalid rounded price accepted: {body!r}")
+
+    for literal in ["9999999999999999.999999999", "0.000000001"]:
+        assert assert_invalid_price(price_body(literal)).__context__ is None
+    for literal in ["12.12345678", "9999999999999999.99999999"]:
+        rounded = brapi.parse_quote(price_body(literal), "AAAA3", "BRL").price
+        assert rounded == Decimal(literal) and str(rounded) == literal, rounded
+    with localcontext() as context:
+        context.prec = 4
+        assert isinstance(assert_invalid_price(price_body("12.12345678")).__context__, InvalidOperation)
+    assert brapi.parse_quote(price_body("12.12345678"), "AAAA3", "BRL").price == Decimal("12.12345678")
     seen = []
 
     class Handler(BaseHTTPRequestHandler):
